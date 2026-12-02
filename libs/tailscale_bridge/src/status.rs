@@ -153,6 +153,9 @@ fn platform_fallback_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "windows")]
     {
+        if let Some(service_cli) = windows_service_tailscale_path() {
+            paths.push(service_cli);
+        }
         if let Ok(pf) = std::env::var("ProgramFiles") {
             paths.push(Path::new(&pf).join("Tailscale").join("tailscale.exe"));
         }
@@ -185,6 +188,68 @@ fn platform_fallback_paths() -> Vec<PathBuf> {
         paths.push(PathBuf::from("/usr/local/bin/tailscale"));
     }
     paths
+}
+
+#[cfg(target_os = "windows")]
+fn windows_service_tailscale_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\Tailscale",
+            "/v",
+            "ImagePath",
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_service_image_path(&stdout)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_service_image_path(reg_output: &str) -> Option<PathBuf> {
+    for line in reg_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("ImagePath") {
+            continue;
+        }
+        let after_type = trimmed
+            .split_once("REG_EXPAND_SZ")
+            .or_else(|| trimmed.split_once("REG_SZ"))?
+            .1
+            .trim();
+        if after_type.is_empty() {
+            return None;
+        }
+        let exe_path = if let Some(rest) = after_type.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("").trim()
+        } else if let Some(idx) = after_type.to_ascii_lowercase().find(".exe") {
+            after_type[..idx + 4].trim()
+        } else {
+            after_type.split_whitespace().next().unwrap_or("").trim()
+        };
+        if exe_path.is_empty() {
+            return None;
+        }
+        // Split on Windows backslash or forward slash so parsing works cleanly in
+        // cross-platform unit tests too.
+        let dir = match exe_path.rfind(['\\', '/']) {
+            Some(pos) => &exe_path[..pos],
+            None => return None,
+        };
+        if dir.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(format!("{dir}\\tailscale.exe")));
+    }
+    None
 }
 
 /// Parses raw `tailscale status --json` output into a normalized, deterministically
@@ -751,5 +816,22 @@ mod tests {
         ] {
             assert!(prof_val.get(key).is_some(), "missing profile key {key}");
         }
+    }
+
+    #[test]
+    fn parses_windows_service_image_path_custom_drive_and_quoted() {
+        let reg_unquoted = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tailscale\r\n    ImagePath    REG_EXPAND_SZ    F:\\Tailscale\\tailscaled.exe\r\n";
+        assert_eq!(
+            parse_windows_service_image_path(reg_unquoted),
+            Some(PathBuf::from(r"F:\Tailscale\tailscale.exe"))
+        );
+
+        let reg_quoted = "    ImagePath    REG_SZ    \"D:\\Program Files\\Tailscale\\tailscaled.exe\" /service\n";
+        assert_eq!(
+            parse_windows_service_image_path(reg_quoted),
+            Some(PathBuf::from(r"D:\Program Files\Tailscale\tailscale.exe"))
+        );
+
+        assert_eq!(parse_windows_service_image_path("ERROR: not found"), None);
     }
 }

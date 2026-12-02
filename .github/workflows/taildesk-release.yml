@@ -368,7 +368,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-15
             arch: arm64
             flutter-version: "3.44.9"
             bridge-artifact: "bridge-artifact-flutter-3.44"

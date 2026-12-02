@@ -25,6 +25,12 @@ type Message = RendezvousMessage;
 
 #[cfg(not(target_os = "ios"))]
 pub(super) fn start_listening() -> ResultType<()> {
+    if crate::tailscale::is_tailscale_only_mode()
+        && Config::get_option("enable-lan-discovery") != "Y"
+    {
+        log::info!("lan discovery listener disabled in Tailscale-only mode");
+        return Ok(());
+    }
     let addr = SocketAddr::from(([0, 0, 0, 0], get_broadcast_port()));
     let socket = std::net::UdpSocket::bind(addr)?;
     socket.set_read_timeout(Some(std::time::Duration::from_millis(1000)))?;
@@ -75,6 +81,12 @@ pub(super) fn start_listening() -> ResultType<()> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn discover() -> ResultType<()> {
+    if crate::tailscale::is_tailscale_only_mode()
+        && Config::get_option("enable-lan-discovery") != "Y"
+    {
+        log::info!("lan discovery ping skipped in Tailscale-only mode");
+        return Ok(());
+    }
     let sockets = send_query()?;
     let rx = spawn_wait_responses(sockets);
     handle_received_peers(rx).await?;

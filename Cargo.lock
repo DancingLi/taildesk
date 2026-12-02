@@ -7148,6 +7148,7 @@ dependencies = [
  "stunclient",
  "sys-locale",
  "system_shutdown",
+ "tailscale_bridge",
  "tao",
  "tauri-winrt-notification",
  "terminfo",
@@ -8204,6 +8205,14 @@ checksum = "7567f71160af5e9abfb4f5a21532cf2174cefe91ac5c336419295685a695cc66"
 dependencies = [
  "windows 0.44.0",
  "zbus",
+]
+
+[[package]]
+name = "tailscale_bridge"
+version = "0.1.0"
+dependencies = [
+ "serde 1.0.228",
+ "serde_json 1.0.118",
 ]
 
 [[package]]

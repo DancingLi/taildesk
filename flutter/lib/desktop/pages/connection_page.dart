@@ -8,7 +8,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
+import 'package:flutter_hbb/desktop/widgets/tailscale_panel.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/models/tailscale_model.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:window_manager/window_manager.dart';
@@ -35,6 +37,7 @@ class OnlineStatusWidget extends StatefulWidget {
 class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcStopped = Get.find<RxBool>(tag: 'stop-service');
   final _svcIsUsingPublicServer = true.obs;
+  final _isTailscaleOnlyMode = false.obs;
   Timer? _updateTimer;
 
   double get em => 14.0;
@@ -80,9 +83,10 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
     setupServerWidget() => Flexible(
           child: Offstage(
-            offstage: !(!_svcStopped.value &&
-                stateGlobal.svcStatus.value == SvcStatus.ready &&
-                _svcIsUsingPublicServer.value),
+            offstage: _isTailscaleOnlyMode.value ||
+                !(!_svcStopped.value &&
+                    stateGlobal.svcStatus.value == SvcStatus.ready &&
+                    _svcIsUsingPublicServer.value),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
@@ -134,6 +138,35 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
             // ready && public
             // No need to show the guide if is custom client.
             if (!isIncomingOnly) setupServerWidget(),
+            if (!isIncomingOnly && _isTailscaleOnlyMode.value)
+              Container(
+                margin: const EdgeInsets.only(left: 10),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF16A34A).withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.verified_user_rounded,
+                      size: 13,
+                      color: Color(0xFF16A34A),
+                    ),
+                    SizedBox(width: 4),
+                    Text(
+                      'Tailscale-Only',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF16A34A),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         );
 
@@ -182,6 +215,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     }
     _svcIsUsingPublicServer.value = await bind.mainIsUsingPublicServer();
     try {
+      _isTailscaleOnlyMode.value = bind.mainIsTailscaleOnlyMode();
+    } catch (_) {}
+    try {
       stateGlobal.videoConnCount.value = status['video_conn_count'] as int;
     } catch (_) {}
   }
@@ -215,10 +251,15 @@ class _ConnectionPageState extends State<ConnectionPage>
   Iterable<Peer> _autocompleteOpts = [];
 
   final _menuOpen = false.obs;
+  late final TailscaleModel _tailscaleModel;
+  int _activeWorkspaceSection = 0;
 
   @override
   void initState() {
     super.initState();
+    _tailscaleModel = TailscaleModel();
+    _tailscaleModel.refresh();
+    _tailscaleModel.startAutoRefresh(interval: const Duration(seconds: 5));
     _allPeersLoader.init(setState);
     _idFocusNode.addListener(onFocusChanged);
     if (_idController.text.isEmpty) {
@@ -238,6 +279,7 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   @override
   void dispose() {
+    _tailscaleModel.dispose();
     _idController.dispose();
     windowManager.removeListener(this);
     _allPeersLoader.clear();
@@ -316,12 +358,128 @@ class _ConnectionPageState extends State<ConnectionPage>
             ).marginOnly(top: 22),
             SizedBox(height: 12),
             Divider().paddingOnly(right: 12),
-            Expanded(child: PeerTabPage()),
+            _buildWorkspaceSectionBar(context).paddingOnly(right: 12, bottom: 8),
+            Expanded(
+              child: _activeWorkspaceSection == 0
+                  ? TailscalePanel(
+                      model: _tailscaleModel,
+                      onFillTarget: (target) {
+                        setState(() {
+                          _idController.id = target;
+                        });
+                      },
+                    ).paddingOnly(right: 12, bottom: 8)
+                  : PeerTabPage(),
+            ),
           ],
         ).paddingOnly(left: 12.0)),
         if (!isOutgoingOnly) const Divider(height: 1),
         if (!isOutgoingOnly) OnlineStatusWidget()
       ],
+    );
+  }
+
+  Widget _buildWorkspaceSectionBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final borderColor = MyTheme.color(context).border3 ?? theme.dividerColor;
+
+    Widget buildTabButton({
+      required int index,
+      required IconData icon,
+      required String label,
+      Widget? trailing,
+    }) {
+      final selected = _activeWorkspaceSection == index;
+      return InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: () {
+          if (_activeWorkspaceSection != index) {
+            setState(() {
+              _activeWorkspaceSection = index;
+            });
+          }
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: selected
+                ? MyTheme.accent.withOpacity(isDark ? 0.22 : 0.12)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: selected ? MyTheme.accent.withOpacity(0.55) : borderColor,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected
+                    ? MyTheme.accent
+                    : theme.textTheme.titleSmall?.color?.withOpacity(0.75),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected
+                      ? MyTheme.accent
+                      : theme.textTheme.titleSmall?.color?.withOpacity(0.85),
+                ),
+              ),
+              if (trailing != null) ...[
+                const SizedBox(width: 6),
+                trailing,
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    return AnimatedBuilder(
+      animation: _tailscaleModel,
+      builder: (context, _) {
+        final onlineCount = _tailscaleModel.snapshot.onlinePeerCount;
+        return Row(
+          children: [
+            buildTabButton(
+              index: 0,
+              icon: Icons.hub_outlined,
+              label: 'Tailscale Devices',
+              trailing: _tailscaleModel.snapshot.isRunning
+                  ? Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF16A34A).withOpacity(0.16),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        '$onlineCount online',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF16A34A),
+                        ),
+                      ),
+                    )
+                  : null,
+            ),
+            const SizedBox(width: 8),
+            buildTabButton(
+              index: 1,
+              icon: Icons.history_rounded,
+              label: translate('Recent sessions'),
+            ),
+          ],
+        );
+      },
     );
   }
 

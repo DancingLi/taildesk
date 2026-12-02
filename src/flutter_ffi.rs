@@ -1205,6 +1205,22 @@ pub fn main_is_using_public_server() -> bool {
     crate::using_public_server()
 }
 
+pub fn main_is_tailscale_only_mode() -> SyncReturn<bool> {
+    SyncReturn(crate::tailscale::is_tailscale_only_mode())
+}
+
+pub fn main_get_tailscale_status_json() -> String {
+    crate::tailscale::get_tailscale_status_json()
+}
+
+pub fn main_get_tailscale_office_preset_json(target_ip: String) -> String {
+    crate::tailscale::get_tailscale_office_preset_json(target_ip)
+}
+
+pub fn main_validate_tailscale_target(target: String) -> SyncReturn<bool> {
+    SyncReturn(crate::tailscale::validate_tailscale_target(target))
+}
+
 pub fn main_discover() {
     discover();
 }

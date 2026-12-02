@@ -351,7 +351,23 @@ impl RendezvousMediator {
                 && !crate::platform::installing_service()
             {
                 let mut futs = Vec::new();
-                let servers = Config::get_rendezvous_servers();
+                let mut servers = Config::get_rendezvous_servers();
+                if crate::tailscale::is_tailscale_only_mode() {
+                    servers.retain(|host| crate::tailscale::is_allowed_rendezvous_host(host));
+                }
+                if servers.is_empty() && crate::tailscale::is_tailscale_only_mode() {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(300),
+                        info,
+                        "Tailscale-only mode active: skipping public rendezvous registration; direct Tailscale listener handles incoming connections"
+                    );
+                    Config::reset_online();
+                    let restarted = MANUAL_RESTART_NOTIFY.notified();
+                    wait_for_retry(5.0, restarted).await;
+                    MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                    SHOULD_EXIT.store(false, Ordering::SeqCst);
+                    continue;
+                }
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 for host in servers.clone() {
@@ -412,6 +428,14 @@ impl RendezvousMediator {
     }
 
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
+        if crate::tailscale::is_tailscale_only_mode()
+            && !crate::tailscale::is_allowed_rendezvous_host(&host)
+        {
+            bail!(
+                "Blocked non-Tailscale rendezvous server in Tailscale-only mode: {}",
+                host
+            );
+        }
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
@@ -634,6 +658,14 @@ impl RendezvousMediator {
     }
 
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
+        if crate::tailscale::is_tailscale_only_mode()
+            && !crate::tailscale::is_allowed_rendezvous_host(&host)
+        {
+            bail!(
+                "Blocked non-Tailscale rendezvous server in Tailscale-only mode: {}",
+                host
+            );
+        }
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
@@ -692,6 +724,20 @@ impl RendezvousMediator {
     }
 
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
+        if crate::tailscale::is_tailscale_only_mode()
+            && !crate::tailscale::is_allowed_rendezvous_host(&host)
+        {
+            hbb_common::throttled_log!(
+                Duration::from_secs(300),
+                warn,
+                "Blocked non-Tailscale rendezvous server in Tailscale-only mode: {}",
+                host
+            );
+            bail!(
+                "Blocked non-Tailscale rendezvous server in Tailscale-only mode: {}",
+                host
+            );
+        }
         log::info!("start rendezvous mediator of {}", host);
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
@@ -1408,35 +1454,109 @@ fn get_direct_port() -> i32 {
 }
 
 async fn direct_server(server: ServerPtr) {
-    let mut listener = None;
+    let mut listener: Option<hbb_common::tokio::net::TcpListener> = None;
+    let mut bound_addr: Option<SocketAddr> = None;
     let mut port = 0;
+    let mut was_tailscale_only = crate::tailscale::is_tailscale_only_mode();
+    let mut last_ip_check: Option<Instant> = None;
     loop {
-        let disabled = !option2bool(
-            OPTION_DIRECT_SERVER,
-            &Config::get_option(OPTION_DIRECT_SERVER),
-        ) || option2bool("stop-service", &Config::get_option("stop-service"));
+        let tailscale_only = crate::tailscale::is_tailscale_only_mode();
+        let direct_opt = Config::get_option(OPTION_DIRECT_SERVER);
+        let direct_enabled = if tailscale_only {
+            direct_opt != "N"
+        } else {
+            option2bool(OPTION_DIRECT_SERVER, &direct_opt)
+        };
+        let disabled =
+            !direct_enabled || option2bool("stop-service", &Config::get_option("stop-service"));
+
+        if tailscale_only != was_tailscale_only && listener.is_some() {
+            log::info!("Direct server policy changed; resetting listener");
+            listener = None;
+            bound_addr = None;
+            was_tailscale_only = tailscale_only;
+            continue;
+        }
+        was_tailscale_only = tailscale_only;
+
         if !disabled && listener.is_none() {
             port = get_direct_port();
-            match hbb_common::tcp::listen_any(port as _).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    log::info!(
-                        "Direct server listening on: {:?}",
-                        listener.as_ref().map(|l| l.local_addr())
+            if tailscale_only {
+                let port_u16 =
+                    u16::try_from(port).unwrap_or(tailscale_bridge::DEFAULT_DIRECT_PORT);
+                let bind_addrs = tokio::task::spawn_blocking(move || {
+                    crate::tailscale::resolve_tailscale_bind_addrs(port_u16)
+                })
+                .await
+                .unwrap_or_default();
+
+                if bind_addrs.is_empty() {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(30),
+                        info,
+                        "Tailscale direct server waiting for local Tailscale IP (port {})",
+                        port_u16
                     );
+                    sleep(2.).await;
+                    continue;
                 }
-                Err(err) => {
-                    // to-do: pass to ui
-                    log::error!(
-                        "Failed to start direct server on port: {}, error: {}",
-                        port,
-                        err
-                    );
-                    loop {
-                        if port != get_direct_port() {
+
+                let mut bound = None;
+                for addr in bind_addrs {
+                    match hbb_common::tokio::net::TcpListener::bind(addr).await {
+                        Ok(l) => {
+                            bound = Some((l, addr));
                             break;
                         }
-                        sleep(1.).await;
+                        Err(err) => {
+                            hbb_common::throttled_log!(
+                                Duration::from_secs(30),
+                                warn,
+                                "Failed to bind Tailscale direct server on {}: {}",
+                                addr,
+                                err
+                            );
+                        }
+                    }
+                }
+                match bound {
+                    Some((l, addr)) => {
+                        listener = Some(l);
+                        bound_addr = Some(addr);
+                        last_ip_check = Some(Instant::now());
+                        log::info!("Tailscale direct server listening on: {}", addr);
+                    }
+                    None => {
+                        sleep(2.).await;
+                        continue;
+                    }
+                }
+            } else {
+                match hbb_common::tcp::listen_any(port as _).await {
+                    Ok(l) => {
+                        bound_addr = l.local_addr().ok();
+                        listener = Some(l);
+                        last_ip_check = Some(Instant::now());
+                        log::info!(
+                            "Direct server listening on: {:?}",
+                            listener.as_ref().map(|l| l.local_addr())
+                        );
+                    }
+                    Err(err) => {
+                        // to-do: pass to ui
+                        log::error!(
+                            "Failed to start direct server on port: {}, error: {}",
+                            port,
+                            err
+                        );
+                        loop {
+                            if port != get_direct_port()
+                                || crate::tailscale::is_tailscale_only_mode()
+                            {
+                                break;
+                            }
+                            sleep(1.).await;
+                        }
                     }
                 }
             }
@@ -1445,14 +1565,57 @@ async fn direct_server(server: ServerPtr) {
             if disabled || port != get_direct_port() {
                 log::info!("Exit direct access listen");
                 listener = None;
+                bound_addr = None;
                 continue;
             }
+            if tailscale_only
+                && last_ip_check
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true)
+            {
+                last_ip_check = Some(Instant::now());
+                let port_u16 =
+                    u16::try_from(port).unwrap_or(tailscale_bridge::DEFAULT_DIRECT_PORT);
+                let checked = tokio::task::spawn_blocking(move || {
+                    crate::tailscale::check_tailscale_bind_addrs(port_u16)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(current_addrs) = checked {
+                    let still_valid = bound_addr
+                        .map(|b| tailscale_bridge::is_tailscale_ip(b.ip()) && current_addrs.contains(&b))
+                        .unwrap_or(false);
+                    let prefer_rebind_to_v4 = bound_addr
+                        .map(|b| b.is_ipv6())
+                        .unwrap_or(false)
+                        && current_addrs.first().map(|a| a.is_ipv4()).unwrap_or(false);
+                    if !still_valid || prefer_rebind_to_v4 {
+                        log::info!(
+                            "Tailscale bind address changed ({:?} -> {:?}); rebinding direct server",
+                            bound_addr,
+                            current_addrs.first()
+                        );
+                        listener = None;
+                        bound_addr = None;
+                        continue;
+                    }
+                }
+            }
             if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+                if tailscale_only && !tailscale_bridge::is_tailscale_ip(addr.ip()) {
+                    log::warn!(
+                        "Rejected non-Tailscale direct connection attempt from {}",
+                        addr
+                    );
+                    drop(stream);
+                    continue;
+                }
                 stream.set_nodelay(true).ok();
                 log::info!("direct access from {}", addr);
                 let local_addr = stream
                     .local_addr()
-                    .unwrap_or(Config::get_any_listen_addr(true));
+                    .unwrap_or_else(|_| bound_addr.unwrap_or(Config::get_any_listen_addr(true)));
                 let server = server.clone();
                 tokio::spawn(async move {
                     allow_err!(

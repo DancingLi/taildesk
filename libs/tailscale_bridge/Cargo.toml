@@ -1,0 +1,10 @@
+[package]
+name = "tailscale_bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Pure-Rust Tailscale status discovery, address guard, and office stream profiles for TailDesk"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

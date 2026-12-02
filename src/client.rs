@@ -437,25 +437,27 @@ impl Client {
             bail!("Incoming only mode");
         }
         // to-do: remember the port for each peer, so that we can retry easier
-        if hbb_common::is_ip_str(peer) {
+        if hbb_common::is_ip_str(peer)
+            || hbb_common::is_domain_port_str(peer)
+            || tailscale_bridge::is_tailscale_target(peer)
+        {
+            let target = if crate::tailscale::is_tailscale_only_mode() {
+                crate::tailscale::validate_and_normalize_direct_peer(
+                    peer,
+                    (RELAY_PORT + 1) as u16,
+                )
+                .map_err(|err| anyhow!(err))?
+            } else if hbb_common::is_ip_str(peer) {
+                check_port(peer, RELAY_PORT + 1)
+            } else if hbb_common::is_domain_port_str(peer) {
+                peer.to_owned()
+            } else {
+                tailscale_bridge::normalize_tailscale_target(peer, (RELAY_PORT + 1) as u16)
+                    .unwrap_or_else(|| check_port(peer, RELAY_PORT + 1))
+            };
             return Ok((
                 (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
-        }
-        // Allow connect to {domain}:{port}
-        if hbb_common::is_domain_port_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
+                    connect_tcp_local(target, None, CONNECT_TIMEOUT).await?,
                     true,
                     None,
                     None,
@@ -472,7 +474,7 @@ impl Client {
         } else {
             (peer, "", key, token)
         };
-        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
+        let (mut rendezvous_server, mut servers, contained) = if other_server.is_empty() {
             crate::get_rendezvous_server(1_000).await
         } else {
             if other_server == PUBLIC_SERVER {
@@ -488,6 +490,19 @@ impl Client {
                 (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
             }
         };
+        if crate::tailscale::is_tailscale_only_mode() {
+            servers.retain(|s| crate::tailscale::is_allowed_rendezvous_host(s));
+            if !crate::tailscale::is_allowed_rendezvous_host(&rendezvous_server) {
+                if let Some(allowed) = servers.pop() {
+                    rendezvous_server = check_port(allowed, RENDEZVOUS_PORT);
+                } else {
+                    bail!(
+                        "Blocked by Tailscale-only mode: target '{}' is not a Tailscale IP or *.ts.net MagicDNS address, and no Tailscale-internal rendezvous server is configured",
+                        peer
+                    );
+                }
+            }
+        }
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -5372,6 +5387,14 @@ pub mod peer_online {
     async fn create_online_stream() -> ResultType<Stream> {
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
+        if crate::tailscale::is_tailscale_only_mode()
+            && !crate::tailscale::is_allowed_rendezvous_host(&rendezvous_server)
+        {
+            bail!(
+                "Online status query disabled in Tailscale-only mode for non-Tailscale server: {}",
+                rendezvous_server
+            );
+        }
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
         if tmp.len() != 2 {
             bail!("Invalid server address: {}", rendezvous_server);

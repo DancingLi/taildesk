@@ -1,0 +1,755 @@
+//! Cross-platform Tailscale CLI discovery and `tailscale status --json` parsing.
+
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{
+    guard::{
+        extract_target_host, is_tailscale_ipv4, is_tailscale_ipv6, select_tailscale_bind_addrs,
+    },
+    profile::{profile_for_path, OfficeStreamProfile},
+};
+
+/// Default RustDesk direct TCP access port.
+pub const DEFAULT_DIRECT_PORT: u16 = 21118;
+
+const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscalePeer {
+    pub id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub os: String,
+    pub online: bool,
+    pub active: bool,
+    pub direct_addr: Option<String>,
+    pub relay: Option<String>,
+    pub path_kind: String,
+    pub connect_target: String,
+    pub recommended_profile: OfficeStreamProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleSnapshot {
+    pub available: bool,
+    pub backend_state: String,
+    pub tailscale_only_mode: bool,
+    pub direct_bind_addrs: Vec<String>,
+    pub self_node: Option<TailscalePeer>,
+    pub peers: Vec<TailscalePeer>,
+    pub error: Option<String>,
+}
+
+impl TailscaleSnapshot {
+    fn unavailable(
+        backend_state: impl Into<String>,
+        tailscale_only: bool,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            available: false,
+            backend_state: backend_state.into(),
+            tailscale_only_mode: tailscale_only,
+            direct_bind_addrs: Vec::new(),
+            self_node: None,
+            peers: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawStatus {
+    #[serde(rename = "BackendState", default, deserialize_with = "null_as_default")]
+    backend_state: String,
+    #[serde(rename = "Self", default)]
+    self_node: Option<RawNode>,
+    #[serde(rename = "Peer", default, deserialize_with = "null_as_default")]
+    peer: HashMap<String, RawNode>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawNode {
+    #[serde(rename = "ID", default, deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(rename = "HostName", default, deserialize_with = "null_as_default")]
+    hostname: String,
+    #[serde(rename = "DNSName", default, deserialize_with = "null_as_default")]
+    dns_name: String,
+    #[serde(rename = "OS", default, deserialize_with = "null_as_default")]
+    os: String,
+    #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_as_default")]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "Online", default, deserialize_with = "null_as_default")]
+    online: bool,
+    #[serde(rename = "Active", default, deserialize_with = "null_as_default")]
+    active: bool,
+    #[serde(rename = "CurAddr", default, deserialize_with = "null_as_default")]
+    cur_addr: String,
+    #[serde(rename = "Relay", default, deserialize_with = "null_as_default")]
+    relay: String,
+    #[serde(rename = "Tags", default, deserialize_with = "null_as_default")]
+    #[allow(dead_code)]
+    tags: Vec<String>,
+    #[serde(rename = "RxBytes", default, deserialize_with = "null_as_default")]
+    #[allow(dead_code)]
+    rx_bytes: u64,
+    #[serde(rename = "TxBytes", default, deserialize_with = "null_as_default")]
+    #[allow(dead_code)]
+    tx_bytes: u64,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Locates the Tailscale CLI binary across Windows, macOS, and Linux installations.
+pub fn find_tailscale_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TAILDESK_TAILSCALE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let binary_name = if cfg!(windows) {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(binary_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    platform_fallback_paths()
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+fn platform_fallback_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            paths.push(Path::new(&pf).join("Tailscale").join("tailscale.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            paths.push(Path::new(&pf86).join("Tailscale").join("tailscale.exe"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            paths.push(
+                Path::new(&local_app)
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+            );
+        }
+        paths.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+        paths.push(PathBuf::from(
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ));
+        paths.push(PathBuf::from("/usr/local/bin/tailscale"));
+        paths.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        paths.push(PathBuf::from("/usr/bin/tailscale"));
+        paths.push(PathBuf::from("/usr/local/bin/tailscale"));
+    }
+    paths
+}
+
+/// Parses raw `tailscale status --json` output into a normalized, deterministically
+/// sorted `TailscaleSnapshot`.
+pub fn parse_tailscale_status_json(
+    raw: &str,
+    direct_port: u16,
+    tailscale_only: bool,
+) -> Result<TailscaleSnapshot, String> {
+    let parsed: RawStatus = serde_json::from_str(raw)
+        .map_err(|err| format!("Failed to parse tailscale status JSON: {err}"))?;
+
+    let effective_port = if direct_port == 0 {
+        DEFAULT_DIRECT_PORT
+    } else {
+        direct_port
+    };
+
+    let mut direct_bind_addrs = Vec::new();
+    let self_node = parsed.self_node.map(|raw_self| {
+        let parsed_ips = parse_valid_tailscale_ips(&raw_self.tailscale_ips);
+        direct_bind_addrs = select_tailscale_bind_addrs(&parsed_ips, effective_port)
+            .into_iter()
+            .map(|sa| sa.to_string())
+            .collect();
+        build_peer("self", &raw_self, true, effective_port)
+    });
+
+    let mut peers = Vec::with_capacity(parsed.peer.len());
+    for (map_key, raw_peer) in &parsed.peer {
+        let fallback_id = if raw_peer.id.trim().is_empty() {
+            map_key.as_str()
+        } else {
+            raw_peer.id.as_str()
+        };
+        let peer = build_peer(fallback_id, raw_peer, false, effective_port);
+        // Exclude Mullvad / exit-only / stub entries without a valid Tailscale CGNAT/ULA IP.
+        if peer.ipv4.is_none() && peer.ipv6.is_none() {
+            continue;
+        }
+        peers.push(peer);
+    }
+
+    sort_peers_deterministically(&mut peers);
+
+    let backend_state = parsed.backend_state.trim().to_owned();
+    let available = backend_state.eq_ignore_ascii_case("Running");
+    let error = if available {
+        None
+    } else if backend_state.is_empty() {
+        Some("Tailscale backend state is unknown".to_owned())
+    } else {
+        Some(format!("Tailscale backend state is {backend_state}"))
+    };
+
+    Ok(TailscaleSnapshot {
+        available,
+        backend_state,
+        tailscale_only_mode: tailscale_only,
+        direct_bind_addrs,
+        self_node,
+        peers,
+        error,
+    })
+}
+
+/// Runs `tailscale status --json` with a bounded timeout and never panics.
+pub fn query_tailscale_status(direct_port: u16, tailscale_only: bool) -> TailscaleSnapshot {
+    let Some(bin) = find_tailscale_binary() else {
+        return TailscaleSnapshot::unavailable(
+            "NotInstalled",
+            tailscale_only,
+            "Tailscale CLI binary was not found in PATH or standard installation paths",
+        );
+    };
+
+    let (status_ok, stdout, stderr) = match run_tailscale_status_cmd(&bin, STATUS_QUERY_TIMEOUT) {
+        Ok(res) => res,
+        Err(err) => {
+            return TailscaleSnapshot::unavailable("Unavailable", tailscale_only, err);
+        }
+    };
+
+    let stdout_trimmed = stdout.trim();
+    if !stdout_trimmed.is_empty() {
+        if let Ok(mut snapshot) =
+            parse_tailscale_status_json(stdout_trimmed, direct_port, tailscale_only)
+        {
+            if !status_ok && snapshot.error.is_none() && !stderr.trim().is_empty() {
+                snapshot.error = Some(stderr.trim().to_owned());
+            }
+            return snapshot;
+        }
+    }
+
+    let err_msg = if !stderr.trim().is_empty() {
+        stderr.trim().to_owned()
+    } else if !status_ok {
+        "tailscale status --json exited with a non-zero status".to_owned()
+    } else {
+        "tailscale status --json returned invalid or empty JSON".to_owned()
+    };
+    TailscaleSnapshot::unavailable("Stopped", tailscale_only, err_msg)
+}
+
+/// Resolves the recommended `OfficeStreamProfile` for a target IP, `ip:port`,
+/// MagicDNS name, or hostname within a `TailscaleSnapshot`.
+pub fn find_profile_for_target(snapshot: &TailscaleSnapshot, target: &str) -> OfficeStreamProfile {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return OfficeStreamProfile::conservative();
+    }
+    let normalized_host = extract_target_host(trimmed);
+
+    for peer in &snapshot.peers {
+        if peer.connect_target.eq_ignore_ascii_case(trimmed) {
+            return peer.recommended_profile.clone();
+        }
+        if let Some(host) = normalized_host.as_deref() {
+            if peer
+                .ipv4
+                .as_deref()
+                .is_some_and(|ip| ip.eq_ignore_ascii_case(host))
+                || peer
+                    .ipv6
+                    .as_deref()
+                    .is_some_and(|ip| ip.eq_ignore_ascii_case(host))
+                || (!peer.dns_name.is_empty() && peer.dns_name.eq_ignore_ascii_case(host))
+                || (!peer.hostname.is_empty() && peer.hostname.eq_ignore_ascii_case(host))
+            {
+                return peer.recommended_profile.clone();
+            }
+        }
+    }
+
+    OfficeStreamProfile::conservative()
+}
+
+fn run_tailscale_status_cmd(
+    bin: &Path,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to spawn {}: {err}", bin.display()))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_reader = std::thread::spawn(move || -> String {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || -> String {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(exit_status)) => break Ok(exit_status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("Timed out waiting for tailscale status --json".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => break Err(format!("Failed while waiting for tailscale CLI: {err}")),
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+
+    match status {
+        Ok(exit_status) => Ok((exit_status.success(), stdout, stderr)),
+        Err(err) => Err(err),
+    }
+}
+
+fn parse_valid_tailscale_ips(raw_ips: &[String]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for s in raw_ips {
+        if let Ok(ip) = s.trim().parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) if is_tailscale_ipv4(v4) => out.push(ip),
+                IpAddr::V6(v6) if is_tailscale_ipv6(v6) => out.push(ip),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn build_peer(fallback_id: &str, raw: &RawNode, is_self: bool, direct_port: u16) -> TailscalePeer {
+    let id = if raw.id.trim().is_empty() {
+        fallback_id.to_owned()
+    } else {
+        raw.id.trim().to_owned()
+    };
+
+    let valid_ips = parse_valid_tailscale_ips(&raw.tailscale_ips);
+    let ipv4 = valid_ips.iter().find_map(|ip| match ip {
+        IpAddr::V4(v4) => Some(v4.to_string()),
+        IpAddr::V6(_) => None,
+    });
+    let ipv6 = valid_ips.iter().find_map(|ip| match ip {
+        IpAddr::V6(v6) => Some(v6.to_string()),
+        IpAddr::V4(_) => None,
+    });
+
+    let direct_addr = non_empty_trimmed(&raw.cur_addr);
+    let relay = non_empty_trimmed(&raw.relay);
+
+    let path_kind = if is_self {
+        "self".to_owned()
+    } else if !raw.online {
+        "offline".to_owned()
+    } else if direct_addr.is_some() {
+        "direct".to_owned()
+    } else {
+        "relay".to_owned()
+    };
+
+    let connect_target = compute_connect_target(ipv4.as_deref(), ipv6.as_deref(), direct_port);
+    let recommended_profile = profile_for_path(&path_kind, relay.as_deref());
+
+    TailscalePeer {
+        id,
+        hostname: raw.hostname.trim().to_owned(),
+        dns_name: raw.dns_name.trim().trim_end_matches('.').to_owned(),
+        ipv4,
+        ipv6,
+        os: raw.os.trim().to_owned(),
+        online: raw.online,
+        active: raw.active,
+        direct_addr,
+        relay,
+        path_kind,
+        connect_target,
+        recommended_profile,
+    }
+}
+
+fn non_empty_trimmed(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn compute_connect_target(ipv4: Option<&str>, ipv6: Option<&str>, direct_port: u16) -> String {
+    if let Some(v4) = ipv4 {
+        if direct_port == DEFAULT_DIRECT_PORT || direct_port == 0 {
+            return v4.to_owned();
+        }
+        return format!("{v4}:{direct_port}");
+    }
+    if let Some(v6) = ipv6 {
+        if direct_port == DEFAULT_DIRECT_PORT || direct_port == 0 {
+            return v6.to_owned();
+        }
+        return format!("[{v6}]:{direct_port}");
+    }
+    String::new()
+}
+
+fn sort_peers_deterministically(peers: &mut [TailscalePeer]) {
+    peers.sort_by(|a, b| {
+        (!a.online)
+            .cmp(&(!b.online))
+            .then_with(|| path_rank(&a.path_kind).cmp(&path_rank(&b.path_kind)))
+            .then_with(|| {
+                a.hostname
+                    .to_ascii_lowercase()
+                    .cmp(&b.hostname.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.dns_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.dns_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn path_rank(path_kind: &str) -> u8 {
+    match path_kind {
+        "direct" => 0,
+        "relay" => 1,
+        "offline" => 2,
+        _ => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_MIXED_STATUS: &str = r#"{
+        "BackendState": "Running",
+        "Self": {
+            "ID": "nSelf001",
+            "HostName": "win-workstation",
+            "DNSName": "win-workstation.tail12345.ts.net.",
+            "OS": "windows",
+            "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"],
+            "Online": true,
+            "Active": false,
+            "CurAddr": "",
+            "Relay": "sjc",
+            "Tags": ["tag:office"],
+            "RxBytes": 0,
+            "TxBytes": 0
+        },
+        "Peer": {
+            "nodekey:offline": {
+                "ID": "nPeerOffline",
+                "HostName": "alpha-linux",
+                "DNSName": "alpha-linux.tail12345.ts.net.",
+                "OS": "linux",
+                "TailscaleIPs": ["100.64.0.30"],
+                "Online": false,
+                "Active": false,
+                "CurAddr": "",
+                "Relay": "lax"
+            },
+            "nodekey:relay": {
+                "ID": "nPeerRelay",
+                "HostName": "beijing-mac",
+                "DNSName": "beijing-mac.tail12345.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.64.0.20", "fd7a:115c:a1e0::20"],
+                "Online": true,
+                "Active": true,
+                "CurAddr": "",
+                "Relay": "sjc",
+                "Tags": ["tag:dev"],
+                "RxBytes": 4096,
+                "TxBytes": 8192
+            },
+            "nodekey:direct": {
+                "ID": "nPeerDirect",
+                "HostName": "zeta-macbook",
+                "DNSName": "zeta-macbook.tail12345.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.64.0.15", "fd7a:115c:a1e0::15"],
+                "Online": true,
+                "Active": true,
+                "CurAddr": "203.0.113.50:41641",
+                "Relay": "lax",
+                "Tags": null,
+                "RxBytes": 99999,
+                "TxBytes": 88888
+            },
+            "nodekey:v6only": {
+                "ID": "nPeerV6Only",
+                "HostName": "ipv6-mac",
+                "DNSName": "ipv6-mac.tail12345.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["fd7a:115c:a1e0::99"],
+                "Online": true,
+                "Active": false,
+                "CurAddr": "[2001:db8::9]:41641",
+                "Relay": "sjc"
+            },
+            "nodekey:mullvad": {
+                "ID": "nMullvadExit",
+                "HostName": "us-lax-wg-001",
+                "DNSName": "us-lax-wg-001.mullvad.ts.net.",
+                "OS": "linux",
+                "TailscaleIPs": null,
+                "Online": true,
+                "Active": false,
+                "CurAddr": "",
+                "Relay": ""
+            },
+            "nodekey:bogusip": {
+                "ID": "nBogusPublic",
+                "HostName": "bogus-exit",
+                "DNSName": "bogus.example.com.",
+                "OS": "linux",
+                "TailscaleIPs": ["192.168.1.99", "8.8.8.8"],
+                "Online": true,
+                "Active": false,
+                "CurAddr": "",
+                "Relay": ""
+            }
+        }
+    }"#;
+
+    #[test]
+    fn parses_real_world_mixed_peers_and_sorts_deterministically() {
+        let snap = parse_tailscale_status_json(SAMPLE_MIXED_STATUS, 21118, true).unwrap();
+        assert!(snap.available);
+        assert_eq!(snap.backend_state, "Running");
+        assert!(snap.tailscale_only_mode);
+        assert_eq!(snap.error, None);
+        assert_eq!(
+            snap.direct_bind_addrs,
+            vec!["100.64.0.10:21118", "[fd7a:115c:a1e0::10]:21118"]
+        );
+
+        let self_node = snap.self_node.as_ref().unwrap();
+        assert_eq!(self_node.path_kind, "self");
+        assert_eq!(self_node.dns_name, "win-workstation.tail12345.ts.net");
+        assert_eq!(self_node.connect_target, "100.64.0.10");
+
+        // Mullvad and non-Tailscale-IP entries must be excluded.
+        assert_eq!(snap.peers.len(), 4);
+
+        // Sort order: Online Direct (ipv6-mac, zeta-macbook) -> Online Relay (beijing-mac) -> Offline (alpha-linux)
+        assert_eq!(snap.peers[0].hostname, "ipv6-mac");
+        assert_eq!(snap.peers[0].path_kind, "direct");
+        assert_eq!(snap.peers[0].connect_target, "fd7a:115c:a1e0::99");
+        assert_eq!(snap.peers[0].recommended_profile.mode, "office_direct");
+
+        assert_eq!(snap.peers[1].hostname, "zeta-macbook");
+        assert_eq!(snap.peers[1].path_kind, "direct");
+        assert_eq!(snap.peers[1].connect_target, "100.64.0.15");
+        assert_eq!(snap.peers[1].recommended_profile.max_bitrate_kbps, 12_000);
+        assert_eq!(snap.peers[1].recommended_profile.target_fps, 60);
+
+        assert_eq!(snap.peers[2].hostname, "beijing-mac");
+        assert_eq!(snap.peers[2].path_kind, "relay");
+        assert_eq!(snap.peers[2].connect_target, "100.64.0.20");
+        assert_eq!(snap.peers[2].recommended_profile.mode, "office_derp_relay");
+        assert_eq!(snap.peers[2].recommended_profile.max_bitrate_kbps, 3_500);
+        assert_eq!(snap.peers[2].recommended_profile.target_fps, 30);
+        assert_eq!(
+            snap.peers[2].recommended_profile.relay_region.as_deref(),
+            Some("sjc")
+        );
+
+        assert_eq!(snap.peers[3].hostname, "alpha-linux");
+        assert_eq!(snap.peers[3].path_kind, "offline");
+        assert_eq!(
+            snap.peers[3].recommended_profile.mode,
+            "office_conservative"
+        );
+    }
+
+    #[test]
+    fn custom_direct_port_updates_connect_target_and_bind_addrs() {
+        let snap = parse_tailscale_status_json(SAMPLE_MIXED_STATUS, 22118, false).unwrap();
+        assert!(!snap.tailscale_only_mode);
+        assert_eq!(
+            snap.direct_bind_addrs,
+            vec!["100.64.0.10:22118", "[fd7a:115c:a1e0::10]:22118"]
+        );
+        assert_eq!(snap.peers[0].connect_target, "[fd7a:115c:a1e0::99]:22118");
+        assert_eq!(snap.peers[1].connect_target, "100.64.0.15:22118");
+    }
+
+    #[test]
+    fn handles_stopped_and_needs_login_and_null_peers() {
+        let stopped_json = r#"{
+            "BackendState": "Stopped",
+            "Self": null,
+            "Peer": null
+        }"#;
+        let snap = parse_tailscale_status_json(stopped_json, 21118, true).unwrap();
+        assert!(!snap.available);
+        assert_eq!(snap.backend_state, "Stopped");
+        assert!(snap.self_node.is_none());
+        assert!(snap.peers.is_empty());
+        assert!(snap.direct_bind_addrs.is_empty());
+        assert!(snap.error.as_deref().unwrap_or("").contains("Stopped"));
+    }
+
+    #[test]
+    fn rejects_malformed_json_gracefully() {
+        let err = parse_tailscale_status_json("{not valid json", 21118, true).unwrap_err();
+        assert!(err.contains("Failed to parse tailscale status JSON"));
+    }
+
+    #[test]
+    fn finds_profile_by_ip_port_or_magicdns() {
+        let snap = parse_tailscale_status_json(SAMPLE_MIXED_STATUS, 21118, true).unwrap();
+        assert_eq!(
+            find_profile_for_target(&snap, "100.64.0.20").mode,
+            "office_derp_relay"
+        );
+        assert_eq!(
+            find_profile_for_target(&snap, "100.64.0.15:21118").mode,
+            "office_direct"
+        );
+        assert_eq!(
+            find_profile_for_target(&snap, "beijing-mac.tail12345.ts.net").mode,
+            "office_derp_relay"
+        );
+        assert_eq!(
+            find_profile_for_target(&snap, "100.64.0.99").mode,
+            "office_conservative"
+        );
+    }
+
+    #[test]
+    fn snapshot_serializes_with_exact_contract_keys() {
+        let snap = parse_tailscale_status_json(SAMPLE_MIXED_STATUS, 21118, true).unwrap();
+        let val = serde_json::to_value(&snap).unwrap();
+        for key in [
+            "available",
+            "backend_state",
+            "tailscale_only_mode",
+            "direct_bind_addrs",
+            "self_node",
+            "peers",
+            "error",
+        ] {
+            assert!(val.get(key).is_some(), "missing snapshot key {key}");
+        }
+        let peer_val = &val["peers"][1];
+        for key in [
+            "id",
+            "hostname",
+            "dns_name",
+            "ipv4",
+            "ipv6",
+            "os",
+            "online",
+            "active",
+            "direct_addr",
+            "relay",
+            "path_kind",
+            "connect_target",
+            "recommended_profile",
+        ] {
+            assert!(peer_val.get(key).is_some(), "missing peer key {key}");
+        }
+        let prof_val = &peer_val["recommended_profile"];
+        for key in [
+            "mode",
+            "max_bitrate_kbps",
+            "target_fps",
+            "quality_label",
+            "enable_sharp_text",
+            "is_relayed",
+            "relay_region",
+        ] {
+            assert!(prof_val.get(key).is_some(), "missing profile key {key}");
+        }
+    }
+}

@@ -66,6 +66,13 @@ impl Capturer {
             stream
         };
 
+        if stream.is_null() {
+            unsafe {
+                dispatch_release(queue);
+            }
+            return Err(CGError::Failure);
+        }
+
         match unsafe { CGDisplayStreamStart(stream) } {
             CGError::Success => Ok(Capturer {
                 stream,
@@ -76,7 +83,13 @@ impl Capturer {
                 display,
                 stopped,
             }),
-            x => Err(x),
+            x => {
+                unsafe {
+                    CFRelease(stream);
+                    dispatch_release(queue);
+                }
+                Err(x)
+            }
         }
     }
 
@@ -97,9 +110,20 @@ impl Capturer {
 impl Drop for Capturer {
     fn drop(&mut self) {
         unsafe {
-            let _ = CGDisplayStreamStop(self.stream);
+            let stop_err = CGDisplayStreamStop(self.stream);
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
-                if *self.stopped.lock().unwrap() {
+                match self.stopped.lock() {
+                    Ok(stopped) if *stopped => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if stop_err != CGError::Success || std::time::Instant::now() >= deadline {
+                    hbb_common::log::warn!(
+                        "CGDisplayStreamStop did not settle cleanly ({:?}); releasing stream",
+                        stop_err
+                    );
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(30));

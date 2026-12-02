@@ -2090,5 +2090,30 @@ class RustdeskImpl {
     throw UnimplementedError("mainDeployDevice");
   }
 
+  bool mainIsTailscaleOnlyMode({dynamic hint}) {
+    return false;
+  }
+
+  Future<String> mainGetTailscaleStatusJson({dynamic hint}) {
+    return Future.value(jsonEncode({
+      'available': false,
+      'backend_state': 'Unsupported',
+      'tailscale_only_mode': false,
+      'direct_bind_addrs': <String>[],
+      'self_node': null,
+      'peers': <dynamic>[],
+      'error': 'Tailscale status is unavailable in web client',
+    }));
+  }
+
+  Future<String> mainGetTailscaleOfficePresetJson(
+      {required String targetIp, dynamic hint}) {
+    return Future.value('{}');
+  }
+
+  bool mainValidateTailscaleTarget({required String target, dynamic hint}) {
+    return false;
+  }
+
   void dispose() {}
 }

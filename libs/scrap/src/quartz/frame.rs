@@ -34,6 +34,11 @@ impl Frame {
         self.inner
     }
 
+    #[inline]
+    pub fn bytes_per_row(&self) -> usize {
+        unsafe { IOSurfaceGetBytesPerRowOfPlane(self.surface, 0) }
+    }
+
     pub fn stride(&self) -> usize {
         self.bgra_stride
     }

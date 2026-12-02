@@ -1,0 +1,623 @@
+name: TailDesk Release Build (Windows + macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. taildesk-v1.5.3-1); leave empty for artifact upload only"
+        required: false
+        default: ""
+        type: string
+      enable_vram:
+        description: "Enable Windows x64 VRAM hardware codec (--features vram, matching upstream release)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "taildesk-v*"
+
+concurrency:
+  group: taildesk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Exact pinned versions from upstream rustdesk 1.5.3 (.github/workflows/flutter-build.yml & bridge.yml)
+  VERSION: "1.5.3"
+  RUST_VERSION: "1.75"
+  MAC_RUST_VERSION: "1.81"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_BRIDGE_VERSION: "3.22.3"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  WINDOWS_ENGINE_URL: "https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip"
+  WINDOWS_ENGINE_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+  USBMMIDD_URL: "https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip"
+  USBMMIDD_SHA256: "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51"
+  NASM_MACOS_VERSION: "2.16.03"
+  NASM_MACOS_SHA256: "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75"
+  RCODESIGN_VERSION: "0.22.0"
+  RCODESIGN_SHA256: "7031ee75ca2a55c558071701078517c05d959e012dd87833ac6b4a23c5ff52b9"
+
+jobs:
+  generate-bridge:
+    name: Generate flutter_rust_bridge (${{ matrix.flutter-version }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flutter-version: "3.22.3"
+            artifact-name: "bridge-artifact"
+          - flutter-version: "3.44.9"
+            artifact-name: "bridge-artifact-flutter-3.44"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux prerequisites for codegen
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libclang-dev \
+            libgtk-3-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            wget
+
+      - name: Install Rust toolchain (${{ env.RUST_VERSION }})
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - name: Cache Cargo crates
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: taildesk-bridge-${{ matrix.flutter-version }}
+
+      - name: Install Flutter (${{ matrix.flutter-version }})
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.flutter-version }}
+          cache: true
+
+      - name: Install flutter_rust_bridge_codegen (${{ env.FLUTTER_RUST_BRIDGE_VERSION }}) & patch pubspec
+        shell: bash
+        run: |
+          cargo install cargo-expand --version "${{ env.CARGO_EXPAND_VERSION }}" --locked
+          cargo install flutter_rust_bridge_codegen --version "${{ env.FLUTTER_RUST_BRIDGE_VERSION }}" --features "uuid" --locked
+          if [[ "${{ matrix.flutter-version }}" == "3.22.3" ]]; then
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          pushd flutter
+          flutter pub get --enforce-lockfile
+          popd
+
+      - name: Regenerate flutter_rust_bridge bindings (including Tailscale FFI)
+        shell: bash
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+          # Verify all 4 Tailscale FFI bindings were generated into Dart & Rust
+          for sym in mainIsTailscaleOnlyMode mainGetTailscaleStatusJson mainGetTailscaleOfficePresetJson mainValidateTailscaleTarget; do
+            if ! grep -q "$sym" ./flutter/lib/generated_bridge.dart; then
+              echo "::error::Missing generated Dart binding: $sym"
+              exit 1
+            fi
+          done
+
+      - name: Upload generated bridge artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact-name }}
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+          if-no-files-found: error
+
+  build-windows-x64:
+    name: Build Windows x64 (Tailscale-Only)
+    needs: [generate-bridge]
+    runs-on: windows-latest
+    steps:
+      - name: Export GitHub Actions cache env for vcpkg
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang (${{ env.LLVM_VERSION }})
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Flutter (${{ env.FLUTTER_VERSION }})
+        id: flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+          cache: true
+
+      - name: Replace Windows x64 Flutter engine with RustDesk custom engine
+        shell: pwsh
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri $env:WINDOWS_ENGINE_URL -OutFile windows-x64-release.zip
+          $hash = (Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:WINDOWS_ENGINE_SHA256) {
+            throw "windows-x64-release.zip SHA-256 mismatch: got $hash"
+          }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          $engineDest = Join-Path $flutterRoot "bin/cache/artifacts/engine/windows-x64-release"
+          New-Item -ItemType Directory -Force -Path $engineDest | Out-Null
+          Move-Item -Force -Path windows-x64-release/* -Destination $engineDest
+
+      - name: Patch Flutter 3.24.5 DropdownMenu filter
+        shell: bash
+        run: |
+          flutter_root="$(cd "$(dirname "$(dirname "$(which flutter)")")" && pwd)"
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$flutter_root/"
+          pushd "$flutter_root"
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          popd
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain (${{ env.RUST_VERSION }})
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg (${{ env.VCPKG_COMMIT_ID }})
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: taildesk-x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies (x64-windows-static)
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install \
+            --triplet x64-windows-static \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "$VCPKG_ROOT/" -name "*.log" | while read -r logfile; do
+              echo "=== $logfile ==="
+              cat "$logfile"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: ${{ github.ref == 'refs/heads/taildesk/main' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: taildesk-x86_64-pc-windows-msvc
+
+      - name: Build RustDesk core + Flutter Windows desktop (tailscale-only)
+        shell: bash
+        run: |
+          FEATURES="flutter,hwcodec,tailscale-only"
+          if [[ "${{ inputs.enable_vram }}" != "false" ]]; then
+            FEATURES="flutter,hwcodec,vram,tailscale-only"
+          fi
+          echo "Building with Cargo features: $FEATURES"
+
+          # Build virtual display DLL required by build.py Windows bundle
+          pushd libs/virtual_display/dylib
+          cargo build --release
+          popd
+
+          cargo build --features "$FEATURES" --lib --release
+          test -f target/release/librustdesk.dll
+
+          pushd flutter
+          flutter build windows --release
+          popd
+
+          mkdir -p taildesk-windows-x64
+          cp -r flutter/build/windows/x64/runner/Release/* taildesk-windows-x64/
+          if [ -f target/release/deps/dylib_virtual_display.dll ]; then
+            cp target/release/deps/dylib_virtual_display.dll taildesk-windows-x64/
+          elif [ -f target/release/dylib_virtual_display.dll ]; then
+            cp target/release/dylib_virtual_display.dll taildesk-windows-x64/
+          else
+            echo "::error::dylib_virtual_display.dll not found"
+            exit 1
+          fi
+
+      - name: Bundle usbmmidd_v2 virtual display driver
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:USBMMIDD_URL -OutFile usbmmidd_v2.zip
+          $hash = (Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:USBMMIDD_SHA256) {
+            throw "usbmmidd_v2.zip SHA-256 mismatch: got $hash"
+          }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath . -Force
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force
+          Move-Item -Force .\usbmmidd_v2 .\taildesk-windows-x64\usbmmidd_v2
+
+      - name: Build WindowInjection.dll (RustDeskTempTopMostWindow)
+        shell: pwsh
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          pushd RustDeskTempTopMostWindow
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          popd
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x86
+
+      - name: Compile WindowInjection.dll & package portable ZIP + EXE + MSI
+        shell: pwsh
+        run: |
+          msbuild RustDeskTempTopMostWindow/WindowInjection/WindowInjection.vcxproj `
+            -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          Copy-Item -Force `
+            "RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll" `
+            "./taildesk-windows-x64/WindowInjection.dll"
+
+          $runnerRes = Get-ChildItem -Path flutter -Recurse -Filter "Runner.res" | Select-Object -First 1
+          if ($runnerRes) {
+            Copy-Item -Force $runnerRes.FullName "./libs/portable/Runner.res"
+          }
+
+          New-Item -ItemType Directory -Force -Path ./artifacts | Out-Null
+
+          # 1. Portable ZIP
+          $zipPath = "./artifacts/taildesk-$($env:VERSION)-windows-x64-portable.zip"
+          Compress-Archive -Path "./taildesk-windows-x64/*" -DestinationPath $zipPath -Force
+
+          # 2. Portable self-extracting EXE
+          (Get-Content res/manifest.xml) | Where-Object { $_ -notmatch 'dpiAware' } | Set-Content res/manifest.xml
+          pushd ./libs/portable
+          python -m pip install -r requirements.txt
+          python ./generate.py -f ../../taildesk-windows-x64/ -o . -e ../../taildesk-windows-x64/rustdesk.exe
+          popd
+          Move-Item -Force "./target/release/rustdesk-portable-packer.exe" `
+            "./artifacts/taildesk-$($env:VERSION)-windows-x64-portable.exe"
+
+          # 3. MSI Installer
+          pushd ./res/msi
+          python preprocess.py --arp -d ../../taildesk-windows-x64
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          if (-not $msi) {
+            throw "MSI build did not produce Package.msi"
+          }
+          Move-Item -Force $msi.FullName "../../artifacts/taildesk-$($env:VERSION)-windows-x64.msi"
+          popd
+
+          Get-FileHash -Path ./artifacts/* -Algorithm SHA256 | Format-Table -AutoSize
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: taildesk-windows-x64
+          path: ./artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: [generate-bridge]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-26
+            arch: arm64
+            flutter-version: "3.44.9"
+            bridge-artifact: "bridge-artifact-flutter-3.44"
+            vcpkg-triplet: arm64-osx
+          # Upstream flutter-build.yml uses macos-26-intel for x86_64-apple-darwin
+          # (fallback: macos-15-intel if your runner pool requires it; macos-13 is retired).
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+            arch: x64
+            flutter-version: "3.24.5"
+            bridge-artifact: "bridge-artifact"
+            vcpkg-triplet: x64-osx
+    env:
+      MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+      MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+      MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+      MACOS_NOTARIZE_JSON: ${{ secrets.MACOS_NOTARIZE_JSON }}
+    steps:
+      - name: Export GitHub Actions cache env for vcpkg
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Import Apple Developer ID certificate (if configured)
+        if: env.MACOS_P12_BASE64 != ''
+        uses: apple-actions/import-codesign-certs@v1
+        with:
+          p12-file-base64: ${{ secrets.MACOS_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_P12_PASSWORD }}
+          keychain: taildesk
+          keychain-password: ${{ secrets.MACOS_P12_PASSWORD }}
+
+      - name: Import notarization API key & rcodesign (if configured)
+        if: env.MACOS_P12_BASE64 != '' && env.MACOS_NOTARIZE_JSON != ''
+        shell: bash
+        run: |
+          printf '%s' "${{ secrets.MACOS_NOTARIZE_JSON }}" | base64 --decode > "${{ github.workspace }}/notarize.json"
+          pushd /tmp
+          wget -q "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F${{ env.RCODESIGN_VERSION }}/apple-codesign-${{ env.RCODESIGN_VERSION }}-macos-universal.tar.gz"
+          echo "${{ env.RCODESIGN_SHA256 }}  apple-codesign-${{ env.RCODESIGN_VERSION }}-macos-universal.tar.gz" | shasum -a 256 -c -
+          tar -xzf "apple-codesign-${{ env.RCODESIGN_VERSION }}-macos-universal.tar.gz"
+          sudo mv "apple-codesign-${{ env.RCODESIGN_VERSION }}-macos-universal/rcodesign" /usr/local/bin/rcodesign
+          popd
+
+      - name: Install Homebrew dependencies & pinned NASM 2.16.03
+        shell: bash
+        run: |
+          brew install llvm create-dmg gnu-sed
+          if ! command -v pkg-config &>/dev/null; then
+            brew install pkg-config
+          fi
+          # Do NOT use `brew install nasm` (installs NASM 3.x which breaks aom/libvpx).
+          wget -q "https://www.nasm.us/pub/nasm/releasebuilds/${{ env.NASM_MACOS_VERSION }}/macosx/nasm-${{ env.NASM_MACOS_VERSION }}-macosx.zip"
+          echo "${{ env.NASM_MACOS_SHA256 }}  nasm-${{ env.NASM_MACOS_VERSION }}-macosx.zip" | shasum -a 256 -c -
+          unzip -q "nasm-${{ env.NASM_MACOS_VERSION }}-macosx.zip"
+          sudo cp "nasm-${{ env.NASM_MACOS_VERSION }}/nasm" /usr/local/bin/nasm
+          nasm --version
+
+      - name: Install Flutter (${{ matrix.flutter-version }})
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.flutter-version }}
+          cache: true
+
+      - name: Configure Flutter for CocoaPods & upstream macOS patches
+        shell: bash
+        run: |
+          flutter_bin="$(command -v flutter)"
+          flutter_root="$(cd "$(dirname "$flutter_bin")/.." && pwd)"
+
+          if [[ "${{ matrix.flutter-version }}" == "3.44.9" ]]; then
+            flutter config --no-enable-swift-package-manager
+            export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          else
+            pushd "$flutter_root"
+            git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+            popd
+          fi
+
+          # Workaround https://github.com/flutter/flutter/issues/133533
+          sed -i.bak 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' \
+            "$flutter_root/packages/flutter/lib/src/scheduler/binding.dart"
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain (${{ env.MAC_RUST_VERSION }})
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: "rustfmt"
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.bridge-artifact }}
+          path: ./
+
+      - name: Setup vcpkg (${{ env.VCPKG_COMMIT_ID }})
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: taildesk-${{ matrix.target }}
+
+      - name: Install vcpkg dependencies (${{ matrix.vcpkg-triplet }})
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install \
+            --triplet "${{ matrix.vcpkg-triplet }}" \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "$VCPKG_ROOT/" -name "*.log" | while read -r logfile; do
+              echo "=== $logfile ==="
+              cat "$logfile"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: ${{ github.ref == 'refs/heads/taildesk/main' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: taildesk-${{ matrix.target }}
+
+      - name: Build Rust core + Flutter macOS .app (tailscale-only + screencapturekit)
+        shell: bash
+        run: |
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          # ScreenCaptureKit (cidre) requires macOS >= 12.3 deployment target
+          MIN_MACOS_VERSION="12.3"
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/g" flutter/macos/Runner.xcodeproj/project.pbxproj
+          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+
+          # Build both liblibrustdesk.dylib and `service` binary with Tailscale-only hardening
+          cargo build \
+            --features "flutter,hwcodec,unix-file-copy-paste,screencapturekit,tailscale-only" \
+            --release \
+            --target "${{ matrix.target }}"
+
+          mkdir -p target/release
+          cp "target/${{ matrix.target }}/release/liblibrustdesk.dylib" target/release/liblibrustdesk.dylib
+          cp "target/${{ matrix.target }}/release/liblibrustdesk.dylib" target/release/librustdesk.dylib
+          cp "target/${{ matrix.target }}/release/service" target/release/service
+
+          mac_arch="arm64"
+          if [[ "${{ matrix.arch }}" == "x64" ]]; then
+            mac_arch="x86_64"
+          fi
+
+          pushd flutter
+          FLUTTER_XCODE_ARCHS="$mac_arch" FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release
+          cp -f ../target/release/service ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/service
+          popd
+
+      - name: Codesign .app & build .dmg (Developer ID or ad-hoc fallback)
+        shell: bash
+        run: |
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          APP_PATH="./flutter/build/macos/Build/Products/Release/RustDesk.app"
+          DMG_PATH="./taildesk-${{ env.VERSION }}-macos-${{ matrix.arch }}.dmg"
+          APP_ZIP="./taildesk-${{ env.VERSION }}-macos-${{ matrix.arch }}.app.zip"
+
+          # Allow create-dmg extra unmount retries on busy macOS CI runners
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+
+          if [[ -n "$MACOS_P12_BASE64" && -n "$MACOS_CODESIGN_IDENTITY" ]]; then
+            security default-keychain -s taildesk.keychain
+            security unlock-keychain -p "$MACOS_P12_PASSWORD" taildesk.keychain
+            bash ./.github/scripts/sign-macos-app.sh \
+              "$APP_PATH" \
+              "$MACOS_CODESIGN_IDENTITY" \
+              ./flutter/macos/Runner/Release.entitlements
+            create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
+              --window-size 800 400 --app-drop-link 600 185 "$DMG_PATH" "$APP_PATH"
+            codesign --force --options runtime -s "$MACOS_CODESIGN_IDENTITY" \
+              --timestamp --deep --strict "$DMG_PATH" -vvv
+            if [[ -f "${{ github.workspace }}/notarize.json" ]]; then
+              rcodesign notary-submit --api-key-path "${{ github.workspace }}/notarize.json" --staple "$DMG_PATH"
+            fi
+          else
+            echo "::notice::MACOS_P12_BASE64 / MACOS_CODESIGN_IDENTITY not set; applying ad-hoc codesign (-). Re-grant macOS Screen Recording & Accessibility TCC permissions after installing updates, or build locally with scripts/build-macos.sh using a stable self-signed certificate."
+            bash ./.github/scripts/sign-macos-app.sh \
+              "$APP_PATH" \
+              "-" \
+              ./flutter/macos/Runner/Release.entitlements
+            create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
+              --window-size 800 400 --app-drop-link 600 185 "$DMG_PATH" "$APP_PATH"
+          fi
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$APP_ZIP"
+          shasum -a 256 "$DMG_PATH" "$APP_ZIP"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: taildesk-macos-${{ matrix.arch }}
+          path: |
+            ./taildesk-${{ env.VERSION }}-macos-${{ matrix.arch }}.dmg
+            ./taildesk-${{ env.VERSION }}-macos-${{ matrix.arch }}.app.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Create GitHub Release (if tagged or release_tag set)
+    if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/taildesk-v') }}
+    needs: [build-windows-x64, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      EFFECTIVE_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.EFFECTIVE_TAG }}
+          name: TailDesk ${{ env.EFFECTIVE_TAG }}
+          prerelease: true
+          files: ./release-artifacts/*

@@ -361,8 +361,9 @@ class _TailscalePanelState extends State<TailscalePanel> {
         context: context,
         icon: Icons.devices_other_rounded,
         title: 'No Tailnet Peers Found',
-        description:
-            'Your local Tailscale node is online, but no remote peers were reported. Sign in to Tailscale on your other Windows or macOS devices under the same Tailnet or check your ACL policy.',
+        description: snapshot.hasError
+            ? snapshot.error!
+            : 'Your local Tailscale node is online, but no remote peers were reported. Sign in to Tailscale on your other Windows or macOS devices under the same Tailnet or check your ACL policy.',
         actionLabel: translate('Refresh'),
         onAction: () => model.refresh(),
       );

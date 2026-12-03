@@ -32,7 +32,10 @@ class SettingsPage extends StatefulWidget implements PageShape {
   final icon = Icon(Icons.settings);
 
   @override
-  final appBarActions = bind.isDisableSettings() ? [] : [ScanButton()];
+  final appBarActions =
+      (bind.isDisableSettings() || isAndroidTailscaleFileTransferOnly())
+          ? []
+          : [ScanButton()];
 
   @override
   State<SettingsPage> createState() => _SettingsState();
@@ -733,6 +736,73 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     final disabledSettings = bind.isDisableSettings();
     final hideSecuritySettings =
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
+    if (isAndroidTailscaleFileTransferOnly()) {
+      const releasesUrl = 'https://github.com/DancingLi/taildesk/releases';
+      return SettingsList(
+        sections: [
+          SettingsSection(
+            title: Text(translate("Settings")),
+            tiles: [
+              SettingsTile(
+                title: Text(translate('Language')),
+                leading: const Icon(Icons.translate),
+                onPressed: (context) {
+                  showLanguageSettings(gFFI.dialogManager);
+                },
+              ),
+              SettingsTile(
+                title: Text(translate(
+                    Theme.of(context).brightness == Brightness.light
+                        ? 'Light Theme'
+                        : 'Dark Theme')),
+                leading: Icon(Theme.of(context).brightness == Brightness.light
+                    ? Icons.dark_mode
+                    : Icons.light_mode),
+                onPressed: (context) {
+                  showThemeSettings(gFFI.dialogManager);
+                },
+              ),
+              SettingsTile.switchTile(
+                initialValue: _checkUpdateOnStartup,
+                title: Text(translate('Check for software update on startup')),
+                onToggle: (bool toValue) async {
+                  await mainSetLocalBoolOption(
+                      kOptionEnableCheckUpdate, toValue);
+                  setState(() => _checkUpdateOnStartup = toValue);
+                },
+              ),
+            ],
+          ),
+          SettingsSection(
+            title: Text(translate("About")),
+            tiles: [
+              SettingsTile(
+                onPressed: (context) async {
+                  await launchUrl(Uri.parse(releasesUrl));
+                },
+                title: Text('${translate('Version')}: $version'),
+                value: const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    'GitHub Releases',
+                    style: TextStyle(decoration: TextDecoration.underline),
+                  ),
+                ),
+                leading: const Icon(Icons.info),
+              ),
+              SettingsTile(
+                title: Text(translate("Build Date")),
+                value: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Text(_buildDate),
+                ),
+                leading: const Icon(Icons.query_builder),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
     final settings = SettingsList(
       sections: [
         customClientSection,

@@ -648,6 +648,13 @@ pub fn check_zombie() {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[tokio::main]
 pub async fn start_server(_is_server: bool) {
+    #[cfg(target_os = "android")]
+    if crate::tailscale::is_tailscale_only_mode() {
+        log::info!(
+            "Android Tailscale file-transfer-only mode is outgoing-only; skipping host server"
+        );
+        return;
+    }
     allow_err!(crate::trusted_devices::initialize());
     crate::RendezvousMediator::start_all().await;
 }

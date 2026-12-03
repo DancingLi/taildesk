@@ -6,8 +6,23 @@ app_path=$1
 identity=$2
 entitlements=$3
 
-sign_args=(--force --options runtime --sign "$identity")
+# Self-signed certificates cannot use Apple's timestamp authority (--timestamp)
+# and have TeamIdentifier=not set, requiring disable-library-validation under
+# Hardened Runtime so embedded Flutter/plugin frameworks load cleanly.
+is_self_signed=0
 if [[ "$identity" != "-" ]]; then
+  cert_pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
+  if [[ -n "$cert_pem" ]]; then
+    cert_subject="$(printf '%s\n' "$cert_pem" | openssl x509 -noout -subject 2>/dev/null | sed -E 's/^subject=[[:space:]]*//' || true)"
+    cert_issuer="$(printf '%s\n' "$cert_pem" | openssl x509 -noout -issuer 2>/dev/null | sed -E 's/^issuer=[[:space:]]*//' || true)"
+    if [[ -n "$cert_subject" && "$cert_subject" == "$cert_issuer" ]]; then
+      is_self_signed=1
+    fi
+  fi
+fi
+
+sign_args=(--force --options runtime --sign "$identity")
+if [[ "$identity" != "-" && "$is_self_signed" -eq 0 ]]; then
   sign_args+=(--timestamp)
 fi
 
@@ -35,7 +50,7 @@ fi
 # so macOS dyld rejects @rpath/FlutterMacOS.framework unless
 # com.apple.security.cs.disable-library-validation is explicitly granted.
 need_disable_lv=0
-if [[ "$identity" == "-" ]]; then
+if [[ "$identity" == "-" || "$is_self_signed" -eq 1 ]]; then
   need_disable_lv=1
 elif [[ -f "$service_path" ]] && codesign -dvv "$service_path" 2>&1 | grep -q '^TeamIdentifier=not set$'; then
   need_disable_lv=1

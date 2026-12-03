@@ -36,6 +36,23 @@ const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
     ],
 }];
 
+const TAILDESK_TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
+    key_id: "2026-ed25519-main",
+    algorithm: SIGNATURE_ALGORITHM,
+    public_key: [
+        3, 130, 127, 185, 250, 204, 130, 79, 19, 203, 143, 31, 155, 1, 105, 126, 46, 86, 42, 253,
+        104, 3, 68, 227, 163, 46, 205, 158, 17, 247, 177, 179,
+    ],
+}];
+
+pub(super) fn active_trusted_update_keys() -> &'static [TrustedUpdateKey] {
+    if crate::tailscale::is_tailscale_only_mode() {
+        TAILDESK_TRUSTED_UPDATE_KEYS
+    } else {
+        TRUSTED_UPDATE_KEYS
+    }
+}
+
 #[derive(Deserialize)]
 struct UpdateMetadata {
     schema_version: u32,
@@ -164,7 +181,7 @@ pub(crate) fn verify_update_metadata(
             requirements: metadata_requirements,
             expected_package_id: PUBLIC_UPDATE_PACKAGE_ID,
             artifact_url_policy,
-            trusted_keys: TRUSTED_UPDATE_KEYS,
+            trusted_keys: active_trusted_update_keys(),
         },
     )
 }

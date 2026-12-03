@@ -1075,9 +1075,6 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if crate::tailscale::is_tailscale_only_mode() {
-        return;
-    }
     if is_custom_client() {
         return;
     }
@@ -1115,12 +1112,22 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     let Some(segments) = url.path_segments() else {
         bail!("Update URL has no path: {}", update_url);
     };
+    let (expected_owner, expected_repo) = crate::tailscale::update_repo_owner_and_name();
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [owner, repo, "releases", "tag", release_id]
+            if *owner == expected_owner && *repo == expected_repo =>
+        {
+            *release_id
+        }
+        [owner, repo, "releases", "tag", release_id, ""]
+            if *owner == expected_owner && *repo == expected_repo =>
+        {
+            *release_id
+        }
         _ => bail!(
-            "Update URL is not a RustDesk release tag URL: {}",
+            "Update URL is not a {} release tag URL: {}",
+            expected_repo,
             update_url
         ),
     };
@@ -1170,9 +1177,7 @@ fn clear_software_update_url() {
     *update_url = String::new();
 }
 
-fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
+fn process_software_update_url(response_url: String) -> ResultType<()> {
     let release_id = release_id_from_update_url(&response_url)?;
     let latest_release_version = display_version_from_release_id(&release_id)?;
 
@@ -1193,13 +1198,78 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     Ok(())
 }
 
+fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
+    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
+    process_software_update_url(resp.url)
+}
+
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Because the url is always `https://api.rustdesk.com/version/latest` (or
+// `https://github.com/<owner>/<repo>/releases/latest` in Tailscale-only mode).
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     if crate::tailscale::is_tailscale_only_mode() {
-        clear_software_update_url();
-        return Ok(());
+        let (owner, repo) = crate::tailscale::update_repo_owner_and_name();
+        let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+        let proxy_conf = Config::get_socks();
+        let tls_url = get_url_for_tls(&url, &proxy_conf);
+        let tls_type = get_cached_tls_type(tls_url);
+        let is_tls_not_cached = tls_type.is_none();
+        let tls_type = tls_type.unwrap_or(TlsType::Rustls);
+        let user_agent = format!("TailDesk/{}", crate::VERSION);
+        let client = create_http_client_async(tls_type, false);
+        let latest_release_response: ResultType<_> = match client
+            .get(&url)
+            .header("User-Agent", &user_agent)
+            .send()
+            .await
+        {
+            Ok(resp) => Ok((tls_type, resp)),
+            Err(err) => {
+                if is_tls_not_cached && err.is_request() {
+                    let tls_type = TlsType::NativeTls;
+                    let client = create_http_client_async(tls_type, false);
+                    match client
+                        .get(&url)
+                        .header("User-Agent", &user_agent)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => Ok((tls_type, resp)),
+                        Err(err) => Err(err.into()),
+                    }
+                } else {
+                    Err(err.into())
+                }
+            }
+        };
+        let result = match latest_release_response {
+            Ok((used_tls_type, response)) => {
+                upsert_tls_cache(tls_url, used_tls_type, false);
+                let status = response.status();
+                if !status.is_success() {
+                    Err(anyhow!(
+                        "TailDesk software update check failed with HTTP status: {status}"
+                    ))
+                } else {
+                    let final_url = response.url().as_str().to_owned();
+                    // When a repository has no non-prerelease release yet, GitHub redirects
+                    // /releases/latest to /releases. Treat that as no update available.
+                    let releases_index = format!("https://github.com/{owner}/{repo}/releases");
+                    if final_url.trim_end_matches('/') == releases_index {
+                        clear_software_update_url();
+                        Ok(())
+                    } else {
+                        process_software_update_url(final_url)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if result.is_err() {
+            clear_software_update_url();
+        }
+        return result;
     }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
@@ -3176,9 +3246,10 @@ mod tests {
 
     #[test]
     fn parses_stable_rustdesk_release_url() {
-        let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
+        let (owner, repo) = crate::tailscale::update_repo_owner_and_name();
+        let update_url = format!("https://github.com/{owner}/{repo}/releases/tag/v1.4.6");
 
-        assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
+        assert_eq!(release_id_from_update_url(&update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
         assert_eq!(
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),

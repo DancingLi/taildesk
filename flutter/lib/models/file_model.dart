@@ -1200,6 +1200,8 @@ class JobController {
         job.state == JobState.error) {
       return true;
     }
+    final wasTerminal =
+        job.state == JobState.done || job.state == JobState.error;
     job.recvJobRes = true;
     if (job.type == JobType.deleteFile) {
       job.state = JobState.done;
@@ -1224,6 +1226,13 @@ class JobController {
       job.state = JobState.done;
     }
     jobTable.refresh();
+    if (!wasTerminal &&
+        job.type == JobType.transfer &&
+        job.state == JobState.done &&
+        job.err != "cancel" &&
+        job.err != "skipped") {
+      _notifyTransferToast(job, success: true);
+    }
     if (job.state == JobState.done || job.state == JobState.error) {
       unregisterTransferConflictJob(id);
     }
@@ -1246,6 +1255,8 @@ class JobController {
     if (jobIndex != -1) {
       final job = jobTable[jobIndex];
       if (job.state == JobState.done && job.err == "cancel") return;
+      final wasTerminal =
+          job.state == JobState.done || job.state == JobState.error;
       job.state = JobState.error;
       job.err = err;
       job.recvJobRes = true;
@@ -1268,6 +1279,13 @@ class JobController {
         }
       }
       jobTable.refresh();
+      if (!wasTerminal &&
+          job.type == JobType.transfer &&
+          job.state == JobState.error &&
+          err != "cancel" &&
+          err != "skipped") {
+        _notifyTransferToast(job, success: false);
+      }
       if (job.state == JobState.done || job.state == JobState.error) {
         unregisterTransferConflictJob(job.id);
       }
@@ -1284,6 +1302,35 @@ class JobController {
       }
     }
     debugPrint("jobError $evt");
+  }
+
+  void _notifyTransferToast(JobProgress job, {required bool success}) {
+    try {
+      final rawName =
+          job.fileName.trim().isNotEmpty ? job.fileName.trim() : job.jobName.trim();
+      final segments = rawName
+          .split(RegExp(r'[/\\]'))
+          .where((segment) => segment.isNotEmpty)
+          .toList();
+      final displayName = segments.isNotEmpty ? segments.last : '';
+      final dirLabel =
+          job.isRemoteToLocal ? translate('Download') : translate('Send');
+      final statusLabel =
+          success ? translate('Finished') : translate('Failed');
+      final details = <String>[];
+      if (success && job.fileCount > 1) {
+        details.add('${job.fileCount} files');
+      }
+      if (success && job.totalSize > 0) {
+        details.add(readableFileSize(job.totalSize.toDouble()));
+      }
+      final detailSuffix =
+          details.isNotEmpty ? ' (${details.join(', ')})' : '';
+      final message = displayName.isNotEmpty
+          ? '$dirLabel $statusLabel: $displayName$detailSuffix'
+          : '$dirLabel $statusLabel$detailSuffix';
+      showToast(message, timeout: const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   void updateJobStatus(int id,

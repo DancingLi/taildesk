@@ -614,6 +614,13 @@ class _GeneralState extends State<_General> {
           'Auto update',
           kOptionAllowAutoUpdate,
           isServer: true,
+          optGetter: bind.mainIsTailscaleOnlyMode()
+              ? () => bind.mainGetOptionSync(key: kOptionAllowAutoUpdate) != 'N'
+              : null,
+          optSetter: bind.mainIsTailscaleOnlyMode()
+              ? (k, v) async =>
+                  await bind.mainSetOption(key: k, value: v ? 'Y' : 'N')
+              : null,
         ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(

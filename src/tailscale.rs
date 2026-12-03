@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use hbb_common::config::{Config, LocalConfig, RENDEZVOUS_PORT};
+use hbb_common::config::{keys, Config, LocalConfig, RENDEZVOUS_PORT};
 use tailscale_bridge::{
     find_profile_for_target, is_blocked_public_rustdesk_host, is_tailscale_ip, is_tailscale_target,
     is_tailscale_url, normalize_tailscale_target, query_tailscale_status, OfficeStreamProfile,
@@ -10,6 +10,29 @@ use tailscale_bridge::{
 };
 
 pub const OPTION_TAILSCALE_ONLY: &str = "tailscale-only";
+pub const TAILDESK_UPDATE_REPO_OWNER: &str = "DancingLi";
+pub const TAILDESK_UPDATE_REPO_NAME: &str = "taildesk";
+
+/// Returns the trusted GitHub `(owner, repo)` for software updates.
+pub fn update_repo_owner_and_name() -> (&'static str, &'static str) {
+    if is_tailscale_only_mode() {
+        (TAILDESK_UPDATE_REPO_OWNER, TAILDESK_UPDATE_REPO_NAME)
+    } else {
+        ("rustdesk", "rustdesk")
+    }
+}
+
+/// Returns `true` when silent background auto-update is enabled.
+///
+/// In Tailscale-only mode, auto-update defaults to enabled unless explicitly
+/// disabled (`"N"`), so clients automatically pick up signed TailDesk releases.
+pub fn is_auto_update_enabled() -> bool {
+    if is_tailscale_only_mode() {
+        Config::get_option(keys::OPTION_ALLOW_AUTO_UPDATE) != "N"
+    } else {
+        Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)
+    }
+}
 
 /// Returns `true` when strict Tailscale-only mode is active.
 ///
@@ -179,6 +202,10 @@ mod tests {
     fn tailscale_only_feature_flag_or_explicit_check() {
         if cfg!(feature = "tailscale-only") {
             assert!(is_tailscale_only_mode());
+            assert_eq!(
+                update_repo_owner_and_name(),
+                (TAILDESK_UPDATE_REPO_OWNER, TAILDESK_UPDATE_REPO_NAME)
+            );
         }
     }
 

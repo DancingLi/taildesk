@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag (e.g. taildesk-v1.5.3-1); leave empty for artifact upload only"
+        description: "Optional GitHub Release tag (e.g. v1.5.4); leave empty for artifact upload only"
         required: false
         default: ""
         type: string
@@ -14,17 +14,19 @@ on:
         default: true
         type: boolean
       targets:
-        description: "Target platforms to build (all, macos-arm64, windows-x64, macos-all)"
+        description: "Target platforms to build (win-mac-arm64, all, macos-arm64, windows-x64, macos-all)"
         required: false
-        default: "all"
+        default: "win-mac-arm64"
         type: choice
         options:
+          - win-mac-arm64
           - all
           - macos-arm64
           - windows-x64
           - macos-all
   push:
     tags:
+      - "v*"
       - "taildesk-v*"
 
 concurrency:
@@ -33,7 +35,7 @@ concurrency:
 
 env:
   # Exact pinned versions from upstream rustdesk 1.5.3 (.github/workflows/flutter-build.yml & bridge.yml)
-  VERSION: "1.5.3"
+  VERSION: "1.5.4"
   RUST_VERSION: "1.75"
   MAC_RUST_VERSION: "1.81"
   LLVM_VERSION: "15.0.6"
@@ -66,11 +68,17 @@ jobs:
       - id: select
         shell: bash
         run: |
-          TARGET="all"
+          TARGET="win-mac-arm64"
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.targets }}" ]]; then
             TARGET="${{ inputs.targets }}"
           fi
           case "$TARGET" in
+            win-mac-arm64)
+              echo "run_windows=true" >> "$GITHUB_OUTPUT"
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"}]' >> "$GITHUB_OUTPUT"
+              ;;
             macos-arm64)
               echo "run_windows=false" >> "$GITHUB_OUTPUT"
               echo "run_macos=true" >> "$GITHUB_OUTPUT"
@@ -446,6 +454,31 @@ jobs:
           keychain: taildesk
           keychain-password: ${{ secrets.MACOS_P12_PASSWORD }}
 
+      - name: Configure & trust self-signed code signing certificate (if applicable)
+        if: env.MACOS_P12_BASE64 != '' && env.MACOS_CODESIGN_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          CERT_PEM="/tmp/taildesk-ci-codesign.pem"
+          CERT_DER="/tmp/taildesk-ci-codesign.cer"
+          if ! security find-certificate -c "$MACOS_CODESIGN_IDENTITY" -p taildesk.keychain > "$CERT_PEM" 2>/dev/null; then
+            security find-certificate -c "$MACOS_CODESIGN_IDENTITY" -p > "$CERT_PEM"
+          fi
+          SUBJECT="$(openssl x509 -in "$CERT_PEM" -noout -subject | sed -E 's/^subject=[[:space:]]*//')"
+          ISSUER="$(openssl x509 -in "$CERT_PEM" -noout -issuer | sed -E 's/^issuer=[[:space:]]*//')"
+          SHA1="$(openssl x509 -in "$CERT_PEM" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr '[:upper:]' '[:lower:]')"
+          echo "Imported signing cert: subject=$SUBJECT | issuer=$ISSUER | sha1=$SHA1"
+          echo "MACOS_CODESIGN_SHA1=$SHA1" >> "$GITHUB_ENV"
+          if [[ -n "$SUBJECT" && "$SUBJECT" == "$ISSUER" ]]; then
+            echo "MACOS_CODESIGN_SELF_SIGNED=1" >> "$GITHUB_ENV"
+            openssl x509 -in "$CERT_PEM" -outform DER -out "$CERT_DER"
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERT_DER"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${{ secrets.MACOS_P12_PASSWORD }}" taildesk.keychain || true
+          else
+            echo "MACOS_CODESIGN_SELF_SIGNED=0" >> "$GITHUB_ENV"
+          fi
+          rm -f "$CERT_PEM" "$CERT_DER"
+
       - name: Import notarization API key & rcodesign (if configured)
         if: env.MACOS_P12_BASE64 != '' && env.MACOS_NOTARIZE_JSON != ''
         shell: bash
@@ -595,15 +628,19 @@ jobs:
 
           if [[ -n "$MACOS_P12_BASE64" && -n "$MACOS_CODESIGN_IDENTITY" ]]; then
             security default-keychain -s taildesk.keychain
-            security unlock-keychain -p "$MACOS_P12_PASSWORD" taildesk.keychain
+            security unlock-keychain -p "${{ secrets.MACOS_P12_PASSWORD }}" taildesk.keychain
             bash ./.github/scripts/sign-macos-app.sh \
               "$APP_PATH" \
               "$MACOS_CODESIGN_IDENTITY" \
               ./flutter/macos/Runner/Release.entitlements
             create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
               --window-size 800 400 --app-drop-link 600 185 "$DMG_PATH" "$APP_PATH"
-            codesign --force --options runtime -s "$MACOS_CODESIGN_IDENTITY" \
-              --timestamp --deep --strict "$DMG_PATH" -vvv
+            DMG_SIGN_ARGS=(--force -s "$MACOS_CODESIGN_IDENTITY" -vvv)
+            if [[ "${MACOS_CODESIGN_SELF_SIGNED:-0}" != "1" ]]; then
+              DMG_SIGN_ARGS+=(--options runtime --timestamp)
+            fi
+            codesign "${DMG_SIGN_ARGS[@]}" "$DMG_PATH"
+            codesign --verify --strict -vvv "$DMG_PATH"
             if [[ -f "${{ github.workspace }}/notarize.json" ]]; then
               rcodesign notary-submit --api-key-path "${{ github.workspace }}/notarize.json" --staple "$DMG_PATH"
             fi
@@ -629,13 +666,29 @@ jobs:
 
           echo "=== Codesign details ==="
           codesign -dvvv "$APP_PATH" 2>&1 || true
+          echo "=== Designated Requirement ==="
+          DESIGNATED_REQ="$(codesign -d -r- "$APP_PATH" 2>&1)"
+          echo "$DESIGNATED_REQ"
+          if [[ -n "$MACOS_P12_BASE64" && -n "$MACOS_CODESIGN_IDENTITY" ]]; then
+            if grep -qi 'cdhash' <<<"$DESIGNATED_REQ"; then
+              echo "ERROR: Designated Requirement contains cdhash; macOS TCC permissions will NOT persist across updates!" >&2
+              exit 1
+            fi
+            if [[ -n "${MACOS_CODESIGN_SHA1:-}" ]] && ! grep -qi "${MACOS_CODESIGN_SHA1}" <<<"$DESIGNATED_REQ"; then
+              echo "ERROR: Designated Requirement does not pin expected cert SHA-1 (${MACOS_CODESIGN_SHA1})" >&2
+              exit 1
+            fi
+          fi
           echo "=== Embedded entitlements ==="
           codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee /tmp/verify-entitlements.plist
           plutil -lint /tmp/verify-entitlements.plist
 
           SIGN_ARGS=(--force --options runtime --sign "-")
           if [[ -n "$MACOS_P12_BASE64" && -n "$MACOS_CODESIGN_IDENTITY" ]]; then
-            SIGN_ARGS=(--force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY")
+            SIGN_ARGS=(--force --options runtime --sign "$MACOS_CODESIGN_IDENTITY")
+            if [[ "${MACOS_CODESIGN_SELF_SIGNED:-0}" != "1" ]]; then
+              SIGN_ARGS+=(--timestamp)
+            fi
           fi
 
           cat > /tmp/check_dl.c <<'EOF'
@@ -686,20 +739,104 @@ jobs:
 
   publish-release:
     name: Create GitHub Release (if tagged or release_tag set)
-    if: ${{ always() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/taildesk-v')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: ${{ always() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/taildesk-v')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     needs: [build-windows-x64, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       EFFECTIVE_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+      RUSTDESK_UPDATE_ED25519_SEED: ${{ secrets.RUSTDESK_UPDATE_ED25519_SEED }}
+      RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ secrets.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
     steps:
+      - name: Checkout update metadata tooling
+        uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: taildesk-*
           path: ./release-artifacts
           merge-multiple: true
+
+      - name: Sign & verify Ed25519 update metadata (rustdesk-update.json)
+        if: env.RUSTDESK_UPDATE_ED25519_SEED != '' && env.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet cryptography
+
+          # Verify secret seed derives configured public key AND matches TAILDESK_TRUSTED_UPDATE_KEYS in Rust source
+          python3 - <<'PY'
+          import base64, os, re
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import ed25519
+
+          seed = base64.b64decode(os.environ["RUSTDESK_UPDATE_ED25519_SEED"], validate=True)
+          pub = base64.b64decode(os.environ["RUSTDESK_UPDATE_ED25519_PUBLIC_KEY"], validate=True)
+          derived = ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+              serialization.Encoding.Raw, serialization.PublicFormat.Raw
+          )
+          assert derived == pub, "RUSTDESK_UPDATE_ED25519_SEED does not match RUSTDESK_UPDATE_ED25519_PUBLIC_KEY"
+
+          src = Path("src/update_metadata.rs").read_text(encoding="utf-8")
+          m = re.search(r"TAILDESK_TRUSTED_UPDATE_KEYS.*?public_key:\s*\[([^\]]+)\]", src, re.S)
+          assert m, "TAILDESK_TRUSTED_UPDATE_KEYS not found in src/update_metadata.rs"
+          embedded = bytes(int(p) for p in m.group(1).split(",") if p.strip())
+          assert embedded == pub, "Embedded TAILDESK_TRUSTED_UPDATE_KEYS does not match RUSTDESK_UPDATE_ED25519_PUBLIC_KEY"
+          print("Ed25519 key consistency check PASSED.")
+          PY
+
+          SIGN_ARGS=()
+          VERIFY_ARGS=()
+          add_artifact() {
+            local platform="$1" arch="$2" fmt="$3" path="$4"
+            if [[ -f "$path" ]]; then
+              SIGN_ARGS+=(--artifact "$platform" "$arch" "$fmt" "$path")
+              VERIFY_ARGS+=(--artifact "$path")
+            fi
+          }
+
+          add_artifact windows x86_64 msi "./release-artifacts/taildesk-${{ env.VERSION }}-windows-x64.msi"
+          add_artifact windows x86_64 exe "./release-artifacts/taildesk-${{ env.VERSION }}-windows-x64-portable.exe"
+          add_artifact macos aarch64 dmg "./release-artifacts/taildesk-${{ env.VERSION }}-macos-arm64.dmg"
+          add_artifact macos x86_64 dmg "./release-artifacts/taildesk-${{ env.VERSION }}-macos-x64.dmg"
+
+          if [[ "${#VERIFY_ARGS[@]}" -eq 0 ]]; then
+            echo "ERROR: No updatable artifacts found in ./release-artifacts" >&2
+            ls -la ./release-artifacts
+            exit 1
+          fi
+
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          RELEASE_BASE_URL="https://github.com/${{ github.repository }}/releases/download"
+
+          python3 res/update/generate_update_metadata.py sign \
+            "${SIGN_ARGS[@]}" \
+            --version "${{ env.VERSION }}" \
+            --release-id "${{ env.EFFECTIVE_TAG }}" \
+            --package-id rustdesk \
+            --release-base-url "$RELEASE_BASE_URL" \
+            --published-at "$PUBLISHED_AT" \
+            --metadata-out ./release-artifacts/rustdesk-update.json \
+            --signature-out ./release-artifacts/rustdesk-update.json.sig
+
+          python3 res/update/generate_update_metadata.py verify \
+            --metadata ./release-artifacts/rustdesk-update.json \
+            --signature ./release-artifacts/rustdesk-update.json.sig \
+            "${VERIFY_ARGS[@]}" \
+            --version "${{ env.VERSION }}" \
+            --release-id "${{ env.EFFECTIVE_TAG }}" \
+            --package-id rustdesk \
+            --release-base-url "$RELEASE_BASE_URL"
+
+          echo "=== rustdesk-update.json ==="
+          cat ./release-artifacts/rustdesk-update.json
+          echo ""
+          echo "=== rustdesk-update.json.sig ==="
+          cat ./release-artifacts/rustdesk-update.json.sig
+          echo ""
 
       - name: Generate SHA256SUMS.txt
         shell: bash
@@ -713,5 +850,5 @@ jobs:
         with:
           tag_name: ${{ env.EFFECTIVE_TAG }}
           name: TailDesk ${{ env.EFFECTIVE_TAG }}
-          prerelease: true
+          prerelease: ${{ contains(env.EFFECTIVE_TAG, '-') }}
           files: ./release-artifacts/*

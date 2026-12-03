@@ -197,7 +197,7 @@ fn check_update(manually: bool) -> ResultType<()> {
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
-    if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {
+    if !(manually || crate::tailscale::is_auto_update_enabled()) {
         return Ok(());
     }
     do_check_software_update()?;
@@ -515,7 +515,7 @@ pub fn start_auto_update_macos() {
 pub fn check_update_as_root() -> ResultType<bool> {
     let _update_lock = acquire_mac_update_lock()?;
     // Allow-auto-update setting
-    if !config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE) {
+    if !crate::tailscale::is_auto_update_enabled() {
         log::info!("[root-update] Auto update is disabled, skipping.");
         return Ok(false);
     }

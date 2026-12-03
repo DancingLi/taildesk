@@ -1,10 +1,10 @@
-name: TailDesk Release Build (Windows + macOS)
+name: TailDesk Release Build (Windows + macOS + Android)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag (e.g. v1.5.4); leave empty for artifact upload only"
+        description: "Optional GitHub Release tag (e.g. v1.5.5); leave empty for artifact upload only"
         required: false
         default: ""
         type: string
@@ -14,11 +14,13 @@ on:
         default: true
         type: boolean
       targets:
-        description: "Target platforms to build (win-mac-arm64, all, macos-arm64, windows-x64, macos-all)"
+        description: "Target platforms to build (win-mac-android, android-arm64, win-mac-arm64, all, macos-arm64, windows-x64, macos-all)"
         required: false
-        default: "win-mac-arm64"
+        default: "win-mac-android"
         type: choice
         options:
+          - win-mac-android
+          - android-arm64
           - win-mac-arm64
           - all
           - macos-arm64
@@ -35,11 +37,14 @@ concurrency:
 
 env:
   # Exact pinned versions from upstream rustdesk 1.5.3 (.github/workflows/flutter-build.yml & bridge.yml)
-  VERSION: "1.5.4"
+  VERSION: "1.5.5"
   RUST_VERSION: "1.75"
   MAC_RUST_VERSION: "1.81"
+  CARGO_NDK_VERSION: "3.1.2"
+  NDK_VERSION: "r28c"
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"
+  ANDROID_FLUTTER_VERSION: "3.24.5"
   FLUTTER_BRIDGE_VERSION: "3.22.3"
   FLUTTER_MACOS_ARM_VERSION: "3.44.9"
   CARGO_EXPAND_VERSION: "1.0.95"
@@ -62,44 +67,64 @@ jobs:
     outputs:
       run_windows: ${{ steps.select.outputs.run_windows }}
       run_macos: ${{ steps.select.outputs.run_macos }}
+      run_android: ${{ steps.select.outputs.run_android }}
       bridge_matrix: ${{ steps.select.outputs.bridge_matrix }}
       macos_matrix: ${{ steps.select.outputs.macos_matrix }}
     steps:
       - id: select
         shell: bash
         run: |
-          TARGET="win-mac-arm64"
+          TARGET="win-mac-android"
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.targets }}" ]]; then
             TARGET="${{ inputs.targets }}"
           fi
           case "$TARGET" in
+            win-mac-android)
+              echo "run_windows=true" >> "$GITHUB_OUTPUT"
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo "run_android=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"}]' >> "$GITHUB_OUTPUT"
+              ;;
+            android-arm64)
+              echo "run_windows=false" >> "$GITHUB_OUTPUT"
+              echo "run_macos=false" >> "$GITHUB_OUTPUT"
+              echo "run_android=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[]' >> "$GITHUB_OUTPUT"
+              ;;
             win-mac-arm64)
               echo "run_windows=true" >> "$GITHUB_OUTPUT"
               echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo "run_android=false" >> "$GITHUB_OUTPUT"
               echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
               echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"}]' >> "$GITHUB_OUTPUT"
               ;;
             macos-arm64)
               echo "run_windows=false" >> "$GITHUB_OUTPUT"
               echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo "run_android=false" >> "$GITHUB_OUTPUT"
               echo 'bridge_matrix=[{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
               echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"}]' >> "$GITHUB_OUTPUT"
               ;;
             windows-x64)
               echo "run_windows=true" >> "$GITHUB_OUTPUT"
               echo "run_macos=false" >> "$GITHUB_OUTPUT"
+              echo "run_android=false" >> "$GITHUB_OUTPUT"
               echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"}]' >> "$GITHUB_OUTPUT"
               echo 'macos_matrix=[]' >> "$GITHUB_OUTPUT"
               ;;
             macos-all)
               echo "run_windows=false" >> "$GITHUB_OUTPUT"
               echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo "run_android=false" >> "$GITHUB_OUTPUT"
               echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
               echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"},{"target":"x86_64-apple-darwin","os":"macos-26-intel","arch":"x64","flutter-version":"3.24.5","bridge-artifact":"bridge-artifact","vcpkg-triplet":"x64-osx"}]' >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "run_windows=true" >> "$GITHUB_OUTPUT"
               echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo "run_android=true" >> "$GITHUB_OUTPUT"
               echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
               echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"},{"target":"x86_64-apple-darwin","os":"macos-26-intel","arch":"x64","flutter-version":"3.24.5","bridge-artifact":"bridge-artifact","vcpkg-triplet":"x64-osx"}]' >> "$GITHUB_OUTPUT"
               ;;
@@ -737,10 +762,201 @@ jobs:
             ./taildesk-${{ env.VERSION }}-macos-${{ matrix.arch }}.app.zip
           if-no-files-found: error
 
+  build-android-arm64:
+    name: Build Android (arm64-v8a File-Transfer-Only)
+    needs: [plan, generate-bridge]
+    if: ${{ needs.plan.outputs.run_android == 'true' }}
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+      ANDROID_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+      ANDROID_KEY_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Export GitHub Actions cache env for vcpkg
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Install Android & native build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            curl \
+            gcc-multilib \
+            git \
+            g++ \
+            g++-multilib \
+            libclang-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            openjdk-17-jdk-headless \
+            pkg-config \
+            wget
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Flutter (${{ env.ANDROID_FLUTTER_VERSION }})
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch Flutter 3.24.5
+        shell: bash
+        run: |
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          pushd "$flutter_root"
+          git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          popd
+
+      - name: Setup Android NDK (${{ env.NDK_VERSION }})
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Setup vcpkg (${{ env.VCPKG_COMMIT_ID }})
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: taildesk-aarch64-linux-android
+
+      - name: Install vcpkg dependencies (arm64-v8a)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        run: |
+          if ! ./flutter/build_android_deps.sh arm64-v8a; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r logfile; do
+              echo "=== $logfile ==="
+              cat "$logfile"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: ${{ github.ref == 'refs/heads/taildesk/main' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: taildesk-aarch64-linux-android
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install Rust toolchain (${{ env.RUST_VERSION }})
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android
+          components: "rustfmt"
+
+      - name: Cache Cargo crates (Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: taildesk-android-lib
+          key: aarch64-linux-android
+
+      - name: Build Rust core for Android arm64-v8a (tailscale-only)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cargo install cargo-ndk --version "${{ env.CARGO_NDK_VERSION }}" --locked
+          cargo ndk --platform 21 --target aarch64-linux-android build --locked --release \
+            --features "flutter,hwcodec,tailscale-only"
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          cp ./target/aarch64-linux-android/release/liblibrustdesk.so \
+            ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+
+      - name: Build & sign Android arm64 APK
+        shell: bash
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH"
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+
+          cleanup_signing() {
+            rm -f ./flutter/android/key.properties ./flutter/android/app/taildesk-release.p12
+          }
+          trap cleanup_signing EXIT
+
+          if [[ -n "$ANDROID_SIGNING_KEY" && -n "$ANDROID_ALIAS" && -n "$ANDROID_KEY_STORE_PASSWORD" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            printf '%s' "$ANDROID_SIGNING_KEY" | base64 --decode > ./flutter/android/app/taildesk-release.p12
+            cat > ./flutter/android/key.properties <<EOF
+          storeFile=taildesk-release.p12
+          storePassword=${ANDROID_KEY_STORE_PASSWORD}
+          keyAlias=${ANDROID_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+          else
+            echo "::notice::ANDROID_SIGNING_KEY not configured; falling back to debug signing config."
+            sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          fi
+
+          pushd flutter
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          popd
+
+          APK_PATH="./taildesk-${{ env.VERSION }}-android-arm64.apk"
+          mv ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$APK_PATH"
+
+          BUILD_TOOLS_DIR="/usr/local/lib/android/sdk/build-tools/$(ls /usr/local/lib/android/sdk/build-tools/ | sort -V | tail -n 1)"
+          echo "=== Verifying Android APK signature with ${BUILD_TOOLS_DIR}/apksigner ==="
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$APK_PATH"
+          shasum -a 256 "$APK_PATH"
+
+      - name: Upload Android arm64 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: taildesk-android-arm64
+          path: ./taildesk-${{ env.VERSION }}-android-arm64.apk
+          if-no-files-found: error
+
   publish-release:
     name: Create GitHub Release (if tagged or release_tag set)
     if: ${{ always() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/taildesk-v')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    needs: [build-windows-x64, build-macos]
+    needs: [build-windows-x64, build-macos, build-android-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

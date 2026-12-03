@@ -2987,6 +2987,15 @@ impl Connection {
             if !self.check_id_whitelist().await {
                 return false;
             }
+            #[cfg(target_os = "android")]
+            if crate::tailscale::is_tailscale_only_mode()
+                && !matches!(lr.union, Some(login_request::Union::FileTransfer(_)))
+            {
+                self.send_login_error("This Android device only allows file transfer")
+                    .await;
+                sleep(1.).await;
+                return false;
+            }
             match lr.union {
                 Some(login_request::Union::FileTransfer(ft)) => {
                     if !Self::permission(

@@ -28,10 +28,14 @@ const kUseBothPasswords = "use-both-passwords";
 class ServerModel with ChangeNotifier {
   bool _isStart = false; // Android MainService status
   bool _mediaOk = false;
+  bool _fileServiceOk = false;
   bool _inputOk = false;
   bool _audioOk = false;
   bool _fileOk = false;
   bool _clipboardOk = false;
+  bool _tailscaleRunning = false;
+  String _tailscaleIp = "";
+  String _tailscaleBindAddr = "";
   bool _showElevation = false;
   bool hideCm = false;
   int _connectStatus = 0; // Rendezvous Server status
@@ -57,6 +61,14 @@ class ServerModel with ChangeNotifier {
   bool get isStart => _isStart;
 
   bool get mediaOk => _mediaOk;
+
+  bool get fileServiceOk => _fileServiceOk;
+
+  bool get tailscaleRunning => _tailscaleRunning;
+
+  String get tailscaleIp => _tailscaleIp;
+
+  String get tailscaleBindAddr => _tailscaleBindAddr;
 
   bool get inputOk => _inputOk;
 
@@ -438,6 +450,70 @@ class ServerModel with ChangeNotifier {
     }
   }
 
+  /// Start or stop the Android file-transfer-only service without requesting
+  /// screen capture (`MediaProjection`), floating window, or accessibility.
+  Future<void> toggleFileTransferService() async {
+    if (_isStart || _fileServiceOk) {
+      await stopService();
+      return;
+    }
+    if (isAndroid) {
+      try {
+        await AndroidDocuments.requireLogFolder();
+        final ok = await showAndroidFileTransferSetup(gFFI);
+        if (!ok) return;
+      } catch (_) {
+        debugPrint('Folder setup failed; continuing file service startup');
+      }
+      await checkRequestNotificationPermission();
+    }
+    await startFileTransferService();
+  }
+
+  /// Start the Android file-transfer-only foreground service.
+  Future<void> startFileTransferService() async {
+    _isStart = true;
+    _fileServiceOk = true;
+    notifyListeners();
+    parent.target?.ffiModel.updateEventListener(parent.target!.sessionId, "");
+    await parent.target?.invokeMethod("init_file_service");
+    await bind.mainStartService();
+    await refreshTailscaleStatus(refreshNative: true);
+    updateClientState();
+  }
+
+  /// Refresh local Android Tailscale VPN IP and listener address.
+  Future<void> refreshTailscaleStatus({bool refreshNative = false}) async {
+    if (!isAndroidTailscaleFileTransferOnly()) return;
+    try {
+      if (refreshNative) {
+        await parent.target?.invokeMethod("refresh_tailscale_ips");
+      }
+      final raw = await bind.mainGetTailscaleStatusJson();
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final available = data['available'] == true;
+      final selfNode = data['self_node'] as Map<String, dynamic>?;
+      final ipv4 = (selfNode?['ipv4'] as String? ?? '').trim();
+      final ipv6 = (selfNode?['ipv6'] as String? ?? '').trim();
+      final ip = ipv4.isNotEmpty ? ipv4 : ipv6;
+      final bindAddrs = (data['direct_bind_addrs'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final bindAddr = bindAddrs.isNotEmpty ? bindAddrs.first : '';
+      if (available != _tailscaleRunning ||
+          ip != _tailscaleIp ||
+          bindAddr != _tailscaleBindAddr) {
+        _tailscaleRunning = available;
+        _tailscaleIp = ip;
+        _tailscaleBindAddr = bindAddr;
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('Failed to refresh Android Tailscale status: $e');
+    }
+  }
+
   /// Start the screen sharing service.
   Future<void> startService() async {
     _isStart = true;
@@ -455,6 +531,7 @@ class ServerModel with ChangeNotifier {
   /// Stop the screen sharing service.
   Future<void> stopService() async {
     _isStart = false;
+    _fileServiceOk = false;
     closeAll();
     await parent.target?.invokeMethod("stop_service");
     await bind.mainStopService();
@@ -478,6 +555,12 @@ class ServerModel with ChangeNotifier {
         _mediaOk = value;
         if (value && !_isStart) {
           startService();
+        }
+        break;
+      case "file_service":
+        _fileServiceOk = value;
+        if (isAndroidTailscaleFileTransferOnly()) {
+          _isStart = value;
         }
         break;
       case "input":

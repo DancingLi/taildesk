@@ -5,6 +5,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,7 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     guard::{
-        extract_target_host, is_tailscale_ipv4, is_tailscale_ipv6, select_tailscale_bind_addrs,
+        extract_target_host, is_tailscale_ip, is_tailscale_ipv4, is_tailscale_ipv6,
+        select_tailscale_bind_addrs,
     },
     profile::{profile_for_path, OfficeStreamProfile},
 };
@@ -21,6 +23,53 @@ use crate::{
 pub const DEFAULT_DIRECT_PORT: u16 = 21118;
 
 const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+static ANDROID_LOCAL_TAILSCALE_IPS: OnceLock<Mutex<Vec<IpAddr>>> = OnceLock::new();
+
+fn android_ip_store() -> &'static Mutex<Vec<IpAddr>> {
+    ANDROID_LOCAL_TAILSCALE_IPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Updates the cached local Tailscale interface IPs reported by Android's
+/// `ConnectivityManager` / `NetworkInterface` monitor.
+///
+/// Only valid Tailscale CGNAT IPv4 (`100.64.0.0/10`) and Tailscale ULA IPv6
+/// (`fd7a:115c:a1e0::/48`) addresses are retained; non-Tailscale IPs are dropped.
+pub fn set_android_local_tailscale_ips(ips: Vec<IpAddr>) {
+    let mut filtered: Vec<IpAddr> = Vec::new();
+    for ip in ips {
+        if is_tailscale_ip(ip) && !filtered.contains(&ip) {
+            filtered.push(ip);
+        }
+    }
+    filtered.sort_by_key(|ip| match ip {
+        IpAddr::V4(_) => 0u8,
+        IpAddr::V6(_) => 1u8,
+    });
+    if let Ok(mut guard) = android_ip_store().lock() {
+        *guard = filtered;
+    }
+}
+
+/// Parses comma- or whitespace-separated IP addresses and updates the Android
+/// local Tailscale IP cache.
+pub fn set_android_local_tailscale_ips_from_csv(csv: &str) {
+    let parsed = csv
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .collect();
+    set_android_local_tailscale_ips(parsed);
+}
+
+/// Returns the cached local Tailscale interface IPs reported on Android.
+pub fn get_android_local_tailscale_ips() -> Vec<IpAddr> {
+    android_ip_store()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailscalePeer {
@@ -337,6 +386,11 @@ pub fn parse_tailscale_status_json(
 
 /// Runs `tailscale status --json` with a bounded timeout and never panics.
 pub fn query_tailscale_status(direct_port: u16, tailscale_only: bool) -> TailscaleSnapshot {
+    if cfg!(target_os = "android") {
+        let ips = get_android_local_tailscale_ips();
+        return build_android_snapshot(&ips, direct_port, tailscale_only);
+    }
+
     let candidates = find_tailscale_binaries();
     let mut non_running_snapshot: Option<TailscaleSnapshot> = None;
     let mut last_state = "NotInstalled";
@@ -460,6 +514,62 @@ fn discover_local_tailscale_ips() -> Vec<IpAddr> {
         }
     }
     Vec::new()
+}
+
+fn build_android_snapshot(
+    ips: &[IpAddr],
+    direct_port: u16,
+    tailscale_only: bool,
+) -> TailscaleSnapshot {
+    let effective_port = if direct_port == 0 {
+        DEFAULT_DIRECT_PORT
+    } else {
+        direct_port
+    };
+    let bind_addrs = select_tailscale_bind_addrs(ips, effective_port);
+    if bind_addrs.is_empty() {
+        return TailscaleSnapshot::unavailable(
+            "Stopped",
+            tailscale_only,
+            "Tailscale VPN is not active on this Android device",
+        );
+    }
+
+    let ipv4 = ips.iter().find_map(|ip| match ip {
+        IpAddr::V4(v4) if is_tailscale_ipv4(*v4) => Some(v4.to_string()),
+        _ => None,
+    });
+    let ipv6 = ips.iter().find_map(|ip| match ip {
+        IpAddr::V6(v6) if is_tailscale_ipv6(*v6) => Some(v6.to_string()),
+        _ => None,
+    });
+    let connect_target = compute_connect_target(ipv4.as_deref(), ipv6.as_deref(), effective_port);
+
+    let self_node = TailscalePeer {
+        id: "self".to_owned(),
+        hostname: "Android".to_owned(),
+        dns_name: String::new(),
+        ipv4,
+        ipv6,
+        os: "android".to_owned(),
+        online: true,
+        active: true,
+        direct_addr: None,
+        relay: None,
+        path_kind: "self".to_owned(),
+        connect_target,
+        recommended_profile: profile_for_path("self", None),
+    };
+
+    TailscaleSnapshot {
+        available: true,
+        backend_state: "Running".to_owned(),
+        tailscale_only_mode: tailscale_only,
+        direct_bind_addrs: bind_addrs.into_iter().map(|sa| sa.to_string()).collect(),
+        self_node: Some(self_node),
+        peers: Vec::new(),
+        error: None,
+    }
 }
 
 fn build_interface_fallback_snapshot(
@@ -1243,5 +1353,48 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         );
         assert!(!still_needs_login.available);
         assert_eq!(still_needs_login.backend_state, "NeedsLogin");
+    }
+
+    #[test]
+    fn android_local_ip_cache_filters_and_builds_snapshot() {
+        set_android_local_tailscale_ips_from_csv(
+            "192.168.1.25, fd7a:115c:a1e0::42, 100.64.0.77, 10.0.0.1, 100.64.0.77",
+        );
+        let cached = get_android_local_tailscale_ips();
+        assert_eq!(
+            cached,
+            vec![
+                "100.64.0.77".parse::<IpAddr>().unwrap(),
+                "fd7a:115c:a1e0::42".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        let running = build_android_snapshot(&cached, DEFAULT_DIRECT_PORT, true);
+        assert!(running.available);
+        assert_eq!(running.backend_state, "Running");
+        assert!(running.error.is_none());
+        assert_eq!(
+            running.direct_bind_addrs,
+            vec!["100.64.0.77:21118", "[fd7a:115c:a1e0::42]:21118"]
+        );
+        assert_eq!(
+            running.self_node.as_ref().and_then(|n| n.ipv4.as_deref()),
+            Some("100.64.0.77")
+        );
+        assert_eq!(
+            running.self_node.as_ref().map(|n| n.os.as_str()),
+            Some("android")
+        );
+
+        set_android_local_tailscale_ips_from_csv("");
+        let stopped = build_android_snapshot(
+            &get_android_local_tailscale_ips(),
+            DEFAULT_DIRECT_PORT,
+            true,
+        );
+        assert!(!stopped.available);
+        assert_eq!(stopped.backend_state, "Stopped");
+        assert!(stopped.direct_bind_addrs.is_empty());
+        assert!(stopped.self_node.is_none());
     }
 }

@@ -23,10 +23,14 @@ class ConnectionPage extends StatefulWidget implements PageShape {
   ConnectionPage({Key? key, required this.appBarActions}) : super(key: key);
 
   @override
-  final icon = const Icon(Icons.connected_tv);
+  final icon = isAndroidTailscaleFileTransferOnly()
+      ? const Icon(Icons.folder_shared_outlined)
+      : const Icon(Icons.connected_tv);
 
   @override
-  final title = translate("Connection");
+  final title = isAndroidTailscaleFileTransferOnly()
+      ? translate("Transfer file")
+      : translate("Connection");
 
   @override
   final List<Widget> appBarActions;
@@ -100,7 +104,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// Connects to the selected peer.
   void onConnect() {
     var id = _idController.id;
-    connect(context, id);
+    connect(context, id, isFileTransfer: isAndroidTailscaleFileTransferOnly());
   }
 
   void onFocusChanged() {
@@ -124,7 +128,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
         ? const SizedBox(height: 0)
         : InkWell(
             onTap: () async {
-              final url = 'https://rustdesk.com/download';
+              final url = bind.mainIsTailscaleOnlyMode()
+                  ? updateUrl
+                  : 'https://rustdesk.com/download';
               // https://pub.dev/packages/url_launcher#configuration
               // https://developer.android.com/training/package-visibility/use-cases#open-urls-custom-tabs
               //
@@ -237,7 +243,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                           color: MyTheme.idColor,
                         ),
                         decoration: InputDecoration(
-                          labelText: translate('Remote ID'),
+                          labelText: isAndroidTailscaleFileTransferOnly()
+                              ? 'Tailscale IP (100.x.x.x)'
+                              : translate('Remote ID'),
                           // hintText: 'Enter your remote ID',
                           border: InputBorder.none,
                           helperStyle: const TextStyle(
@@ -338,8 +346,11 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 width: 60,
                 height: 60,
                 child: IconButton(
-                  icon: const Icon(Icons.arrow_forward,
-                      color: MyTheme.darkGray, size: 45),
+                  icon: isAndroidTailscaleFileTransferOnly()
+                      ? const Icon(Icons.folder_open,
+                          color: MyTheme.accent, size: 34)
+                      : const Icon(Icons.arrow_forward,
+                          color: MyTheme.darkGray, size: 45),
                   onPressed: onConnect,
                 ),
               ),

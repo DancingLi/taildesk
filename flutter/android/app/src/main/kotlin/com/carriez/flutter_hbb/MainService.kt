@@ -191,10 +191,13 @@ class MainService : Service() {
 
     companion object {
         private var _isReady = false // media permission ready status
+        private var _isFileServiceRunning = false // file-transfer-only service status
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
         val isReady: Boolean
             get() = _isReady
+        val isFileServiceRunning: Boolean
+            get() = _isFileServiceRunning
         val isStart: Boolean
             get() = _isStart
         val isAudioStart: Boolean
@@ -253,6 +256,7 @@ class MainService : Service() {
         val configPath = prefs.getString(KEY_APP_DIR_CONFIG_PATH, "") ?: ""
         val homePath = applicationContext.getExternalFilesDir(null)?.absolutePath
             ?: applicationContext.filesDir.absolutePath
+        TailscaleNetworkMonitor.start(applicationContext)
         FFI.startServer(configPath, homePath, "")
         FFI.setInputServiceOpen(InputService.isOpen)
 
@@ -260,6 +264,7 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
+        _isFileServiceRunning = false
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
         super.onDestroy()
@@ -347,6 +352,15 @@ class MainService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACT_INIT_FILE_TRANSFER_SERVICE) {
+            Log.d(logTag, "file-transfer-only service starting: ${startId}:${Thread.currentThread()}")
+            TailscaleNetworkMonitor.refresh(applicationContext)
+            _isFileServiceRunning = true
+            FFI.startService()
+            createForegroundNotification()
+            checkMediaPermission()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
             if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
                 FFI.startService()
@@ -673,6 +687,7 @@ class MainService : Service() {
     fun destroy() {
         Log.d(logTag, "destroy service")
         _isReady = false
+        _isFileServiceRunning = false
         _isAudioStart = false
 
         stopCapture()
@@ -696,6 +711,12 @@ class MainService : Service() {
             MainActivity.flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
                 mapOf("name" to "media", "value" to isReady.toString())
+            )
+        }
+        Handler(Looper.getMainLooper()).post {
+            MainActivity.flutterMethodChannel?.invokeMethod(
+                "on_state_changed",
+                mapOf("name" to "file_service", "value" to isFileServiceRunning.toString())
             )
         }
         Handler(Looper.getMainLooper()).post {
@@ -848,14 +869,20 @@ class MainService : Service() {
         } else {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT)
         }
+        val notifyTitle = runCatching { getString(R.string.app_name) }.getOrDefault(DEFAULT_NOTIFY_TITLE)
+        val notifyText = if (_isFileServiceRunning && !isReady) {
+            "${translate("Transfer file")} - ${translate(DEFAULT_NOTIFY_TEXT)}"
+        } else {
+            translate(DEFAULT_NOTIFY_TEXT)
+        }
         val notification = notificationBuilder
             .setOngoing(true)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
+            .setContentTitle(notifyTitle)
+            .setContentText(notifyText)
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))

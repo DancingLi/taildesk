@@ -2595,6 +2595,9 @@ connectMainDesktop(String id,
 }
 
 /// Connect to a peer with [id].
+bool isAndroidTailscaleFileTransferOnly() =>
+    isAndroid && bind.mainIsTailscaleOnlyMode();
+
 /// If [isFileTransfer], starts a session only for file transfer.
 /// If [isViewCamera], starts a session only for view camera.
 /// If [isTcpTunneling], starts a session only for tcp tunneling.
@@ -2611,6 +2614,13 @@ connect(BuildContext context, String id,
     bool? isSharedPassword,
     String loginMethod = ''}) async {
   if (id == '') return;
+  if (isAndroidTailscaleFileTransferOnly()) {
+    isFileTransfer = true;
+    isViewCamera = false;
+    isTerminal = false;
+    isTcpTunneling = false;
+    isRDP = false;
+  }
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {

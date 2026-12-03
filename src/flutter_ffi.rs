@@ -3219,4 +3219,24 @@ pub mod server_side {
             log::error!("Failed to sync input service state: {}", e);
         }
     }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_setLocalTailscaleIps(
+        mut env: JNIEnv,
+        _class: JClass,
+        ips_csv: JString,
+    ) {
+        if let Ok(csv) = env.get_string(&ips_csv) {
+            let csv_str: String = csv.into();
+            tailscale_bridge::set_android_local_tailscale_ips_from_csv(&csv_str);
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_isTailscaleOnlyMode(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        jboolean::from(crate::tailscale::is_tailscale_only_mode())
+    }
 }

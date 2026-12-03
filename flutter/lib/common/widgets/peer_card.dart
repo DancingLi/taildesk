@@ -575,6 +575,11 @@ abstract class BasePeerCard extends StatelessWidget {
   @protected
   Future<List<MenuEntryBase<String>>> _buildConnectionMenuItems(
       BuildContext context) async {
+    if (isAndroidTailscaleFileTransferOnly()) {
+      return [
+        _transferFileAction(context),
+      ];
+    }
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),

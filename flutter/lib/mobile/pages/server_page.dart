@@ -18,10 +18,14 @@ import 'home_page.dart';
 
 class ServerPage extends StatefulWidget implements PageShape {
   @override
-  final title = translate("Share screen");
+  final title = isAndroidTailscaleFileTransferOnly()
+      ? translate("Receive")
+      : translate("Share screen");
 
   @override
-  final icon = const Icon(Icons.mobile_screen_share);
+  final icon = isAndroidTailscaleFileTransferOnly()
+      ? const Icon(Icons.download_for_offline_outlined)
+      : const Icon(Icons.mobile_screen_share);
 
   @override
   final appBarActions = (!bind.isDisableSettings() &&
@@ -188,7 +192,13 @@ class _ServerPageState extends State<ServerPage> {
     super.initState();
     _updateTimer = periodic_immediate(const Duration(seconds: 3), () async {
       await gFFI.serverModel.fetchID();
+      if (isAndroidTailscaleFileTransferOnly()) {
+        await gFFI.serverModel.refreshTailscaleStatus();
+      }
     });
+    if (isAndroidTailscaleFileTransferOnly()) {
+      gFFI.serverModel.refreshTailscaleStatus(refreshNative: true);
+    }
     gFFI.serverModel.checkAndroidPermission();
   }
 
@@ -201,6 +211,7 @@ class _ServerPageState extends State<ServerPage> {
   @override
   Widget build(BuildContext context) {
     checkService();
+    final isFileTransferOnly = isAndroidTailscaleFileTransferOnly();
     return ChangeNotifierProvider.value(
         value: gFFI.serverModel,
         child: Consumer<ServerModel>(
@@ -211,9 +222,12 @@ class _ServerPageState extends State<ServerPage> {
                       mainAxisAlignment: MainAxisAlignment.start,
                       children: [
                         buildPresetPasswordWarningMobile(),
-                        gFFI.serverModel.isStart
-                            ? ServerInfo()
-                            : ServiceNotRunningNotification(),
+                        if (isFileTransferOnly)
+                          const _TailscaleFileHostCard()
+                        else
+                          gFFI.serverModel.isStart
+                              ? ServerInfo()
+                              : ServiceNotRunningNotification(),
                         const ConnectionManager(),
                         const PermissionChecker(),
                         SizedBox.fromSize(size: const Size(0, 15.0)),
@@ -455,6 +469,139 @@ class ScamWarningDialogState extends State<ScamWarningDialog> {
   }
 }
 
+class _TailscaleFileHostCard extends StatelessWidget {
+  const _TailscaleFileHostCard({Key? key}) : super(key: key);
+
+  void _copy(String value) {
+    if (value.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: value));
+    showToast(translate('Copied'));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final serverModel = Provider.of<ServerModel>(context);
+    final running = serverModel.isStart || serverModel.fileServiceOk;
+    final hasIp = serverModel.tailscaleRunning && serverModel.tailscaleIp.isNotEmpty;
+    final showOneTime = serverModel.approveMode != 'click' &&
+        serverModel.verificationMethod != kUsePermanentPassword;
+    const textStyleHeading = TextStyle(
+        fontSize: 15.0, fontWeight: FontWeight.bold, color: Colors.grey);
+    const textStyleValue =
+        TextStyle(fontSize: 22.0, fontWeight: FontWeight.bold);
+
+    final statusColor = !hasIp
+        ? Colors.orange
+        : (running ? Colors.green : MyTheme.darkGray);
+    final statusIcon = !hasIp
+        ? Icons.vpn_lock_outlined
+        : (running ? Icons.check_circle_outline : Icons.pause_circle_outline);
+    final statusText = !hasIp
+        ? 'Tailscale VPN not active (open Tailscale app first)'
+        : (running
+            ? 'Ready · Listen ${serverModel.tailscaleBindAddr.isNotEmpty ? serverModel.tailscaleBindAddr : serverModel.tailscaleIp}'
+            : translate('Service is not running'));
+
+    return PaddingCard(
+      title: translate('Your Device'),
+      titleIcon: const Icon(Icons.folder_shared_outlined),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Icon(Icons.lan_outlined, color: Colors.grey, size: 22)
+                .marginOnly(right: 12),
+            const Text('Tailscale IP', style: textStyleHeading),
+            const Spacer(),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: translate('Refresh'),
+              icon: const Icon(Icons.refresh, size: 20),
+              onPressed: () =>
+                  serverModel.refreshTailscaleStatus(refreshNative: true),
+            ),
+          ]),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Text(
+                  hasIp ? serverModel.tailscaleIp : '-',
+                  style: textStyleValue,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (hasIp)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.copy_outlined),
+                  onPressed: () => _copy(serverModel.tailscaleIp),
+                ),
+            ],
+          ).marginOnly(left: 34, bottom: 10),
+          Row(children: [
+            const Icon(Icons.lock_outline, color: Colors.grey, size: 22)
+                .marginOnly(right: 12),
+            Text(translate('One-time Password'), style: textStyleHeading),
+          ]),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                (!running || !showOneTime)
+                    ? '-'
+                    : serverModel.serverPasswd.value.text,
+                style: textStyleValue,
+              ),
+              if (running && showOneTime)
+                Row(children: [
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.refresh),
+                    onPressed: () => bind.mainUpdateTemporaryPassword(),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.copy_outlined),
+                    onPressed: () =>
+                        _copy(serverModel.serverPasswd.value.text.trim()),
+                  ),
+                ]),
+            ],
+          ).marginOnly(left: 34, bottom: 12),
+          Row(children: [
+            Icon(statusIcon, color: statusColor, size: 20)
+                .marginOnly(right: 10),
+            Expanded(
+              child: Text(
+                statusText,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: statusColor,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ]).marginOnly(bottom: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: running
+                  ? ButtonStyle(
+                      backgroundColor: MaterialStateProperty.all(Colors.red))
+                  : null,
+              icon: Icon(running ? Icons.stop : Icons.play_arrow),
+              onPressed: serverModel.toggleFileTransferService,
+              label: Text(translate(
+                  running ? 'Stop service' : 'Start service')),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class ServerInfo extends StatelessWidget {
   final model = gFFI.serverModel;
   final emptyController = TextEditingController(text: "-");
@@ -626,6 +773,35 @@ class _PermissionCheckerState extends State<PermissionChecker> {
     final permissionChangeLocked = isAndroid &&
         serverModel.clients.any((c) => !c.disconnected) &&
         !allowPermChangeInAcceptWindow;
+    if (isAndroidTailscaleFileTransferOnly()) {
+      return PaddingCard(
+        title: translate("Transfer file"),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            PermissionRow(
+              translate("Transfer file"),
+              serverModel.fileOk,
+              serverModel.toggleFile,
+              enabled: !permissionChangeLocked,
+            ),
+            if (!bind.isDisableSettings() &&
+                !bind.isOutgoingOnly() &&
+                bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) !=
+                    'Y')
+              ListTile(
+                dense: true,
+                contentPadding:
+                    const EdgeInsetsDirectional.only(start: _folderOptionIndent),
+                title: Text(translate('Change Path')),
+                trailing: const Icon(Icons.chevron_right),
+                enabled: !permissionChangeLocked,
+                onTap: _selectFolder,
+              ),
+          ],
+        ),
+      );
+    }
     return PaddingCard(
         title: translate("Permissions"),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

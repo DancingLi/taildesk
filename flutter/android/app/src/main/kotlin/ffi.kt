@@ -30,4 +30,6 @@ object FFI {
     external fun isServiceClipboardEnabled(): Boolean
     external fun setDocumentLogsEnabled(enabled: Boolean)
     external fun setInputServiceOpen(open: Boolean)
+    external fun setLocalTailscaleIps(ipsCsv: String)
+    external fun isTailscaleOnlyMode(): Boolean
 }

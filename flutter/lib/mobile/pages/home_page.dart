@@ -47,14 +47,19 @@ class HomePageState extends State<HomePage> {
 
   void initPages() {
     _pages.clear();
+    _chatPageTabIndex = -1;
     if (!bind.isIncomingOnly()) {
       _pages.add(ConnectionPage(
         appBarActions: [],
       ));
     }
     if (isAndroid && !bind.isOutgoingOnly()) {
-      _chatPageTabIndex = _pages.length;
-      _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
+      if (isAndroidTailscaleFileTransferOnly()) {
+        _pages.add(ServerPage());
+      } else {
+        _chatPageTabIndex = _pages.length;
+        _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
+      }
     }
     _pages.add(SettingsPage());
   }
@@ -150,7 +155,9 @@ class HomePageState extends State<HomePage> {
         ],
       );
     }
-    return Text(bind.mainGetAppNameSync());
+    return Text(isAndroidTailscaleFileTransferOnly()
+        ? 'TailDesk'
+        : bind.mainGetAppNameSync());
   }
 }
 

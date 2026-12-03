@@ -12,6 +12,8 @@ pub use guard::{
 };
 pub use profile::{profile_for_path, OfficeStreamProfile};
 pub use status::{
-    find_profile_for_target, find_tailscale_binary, parse_tailscale_status_json,
-    query_tailscale_status, TailscalePeer, TailscaleSnapshot, DEFAULT_DIRECT_PORT,
+    find_profile_for_target, find_tailscale_binary, get_android_local_tailscale_ips,
+    parse_tailscale_status_json, query_tailscale_status, set_android_local_tailscale_ips,
+    set_android_local_tailscale_ips_from_csv, TailscalePeer, TailscaleSnapshot,
+    DEFAULT_DIRECT_PORT,
 };

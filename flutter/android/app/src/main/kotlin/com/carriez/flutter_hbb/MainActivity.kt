@@ -81,7 +81,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) {
+        if (MainService.isReady || MainService.isFileServiceRunning) {
             Intent(activity, MainService::class.java).also {
                 bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
             }
@@ -102,11 +102,16 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        TailscaleNetworkMonitor.refresh(applicationContext)
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
                 mapOf("name" to "input", "value" to inputPer.toString())
+            )
+            flutterMethodChannel?.invokeMethod(
+                "on_state_changed",
+                mapOf("name" to "file_service", "value" to MainService.isFileServiceRunning.toString())
             )
         }
     }
@@ -301,6 +306,25 @@ class MainActivity : FlutterActivity() {
                     requestMediaProjection()
                     result.success(true)
                 }
+                "init_file_service" -> {
+                    TailscaleNetworkMonitor.refresh(applicationContext)
+                    val serviceIntent = Intent(activity, MainService::class.java).apply {
+                        action = ACT_INIT_FILE_TRANSFER_SERVICE
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        activity.startForegroundService(serviceIntent)
+                    } else {
+                        startService(serviceIntent)
+                    }
+                    Intent(activity, MainService::class.java).also {
+                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+                    }
+                    result.success(true)
+                }
+                "refresh_tailscale_ips" -> {
+                    val ips = TailscaleNetworkMonitor.refresh(applicationContext)
+                    result.success(ips)
+                }
                 "start_capture" -> {
                     mainService?.let {
                         result.success(it.startCapture())
@@ -314,7 +338,8 @@ class MainActivity : FlutterActivity() {
                         it.destroy()
                         result.success(true)
                     } ?: let {
-                        result.success(false)
+                        stopService(Intent(activity, MainService::class.java))
+                        result.success(true)
                     }
                 }
                 "check_permission" -> {
@@ -348,6 +373,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "check_service" -> {
+                    TailscaleNetworkMonitor.refresh(applicationContext)
                     Companion.flutterMethodChannel?.invokeMethod(
                         "on_state_changed",
                         mapOf("name" to "input", "value" to InputService.isOpen.toString())
@@ -355,6 +381,10 @@ class MainActivity : FlutterActivity() {
                     Companion.flutterMethodChannel?.invokeMethod(
                         "on_state_changed",
                         mapOf("name" to "media", "value" to MainService.isReady.toString())
+                    )
+                    Companion.flutterMethodChannel?.invokeMethod(
+                        "on_state_changed",
+                        mapOf("name" to "file_service", "value" to MainService.isFileServiceRunning.toString())
                     )
                     result.success(true)
                 }

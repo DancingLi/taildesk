@@ -2,7 +2,8 @@
 
 use std::net::SocketAddr;
 
-use hbb_common::config::{keys, Config, LocalConfig, RENDEZVOUS_PORT};
+use base::config::keys;
+use hbb_common::config::{Config, LocalConfig, RENDEZVOUS_PORT};
 use tailscale_bridge::{
     find_profile_for_target, is_blocked_public_rustdesk_host, is_tailscale_ip, is_tailscale_target,
     is_tailscale_url, normalize_tailscale_target, query_tailscale_status, OfficeStreamProfile,

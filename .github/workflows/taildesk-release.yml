@@ -287,7 +287,11 @@ jobs:
           flutter_root="$(cd "$(dirname "$(dirname "$(which flutter)")")" && pwd)"
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$flutter_root/"
           pushd "$flutter_root"
-          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if git apply --reverse --check flutter_3.24.4_dropdown_menu_enableFilter.diff 2>/dev/null; then
+            echo "Flutter 3.24.4 dropdown patch already applied (restored from cache)."
+          else
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
           popd
 
       - name: Get Flutter packages (lockfile enforced)
@@ -549,7 +553,11 @@ jobs:
             bash .github/patches/apply_flutter_3.44_source_patches.sh
           else
             pushd "$flutter_root"
-            git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+            if git apply --reverse --check "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff" 2>/dev/null; then
+              echo "Flutter 3.24.4 dropdown patch already applied (restored from cache)."
+            else
+              git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+            fi
             popd
           fi
 
@@ -827,7 +835,11 @@ jobs:
         run: |
           flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
           pushd "$flutter_root"
-          git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          if git apply --reverse --check "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff" 2>/dev/null; then
+            echo "Flutter 3.24.4 dropdown patch already applied (restored from cache)."
+          else
+            git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
           popd
 
       - name: Setup Android NDK (${{ env.NDK_VERSION }})

@@ -13,6 +13,16 @@ on:
         required: false
         default: true
         type: boolean
+      targets:
+        description: "Target platforms to build (all, macos-arm64, windows-x64, macos-all)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macos-arm64
+          - windows-x64
+          - macos-all
   push:
     tags:
       - "taildesk-v*"
@@ -44,17 +54,57 @@ env:
   RCODESIGN_SHA256: "7031ee75ca2a55c558071701078517c05d959e012dd87833ac6b4a23c5ff52b9"
 
 jobs:
+  plan:
+    name: Plan build targets
+    runs-on: ubuntu-latest
+    outputs:
+      run_windows: ${{ steps.select.outputs.run_windows }}
+      run_macos: ${{ steps.select.outputs.run_macos }}
+      bridge_matrix: ${{ steps.select.outputs.bridge_matrix }}
+      macos_matrix: ${{ steps.select.outputs.macos_matrix }}
+    steps:
+      - id: select
+        shell: bash
+        run: |
+          TARGET="all"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.targets }}" ]]; then
+            TARGET="${{ inputs.targets }}"
+          fi
+          case "$TARGET" in
+            macos-arm64)
+              echo "run_windows=false" >> "$GITHUB_OUTPUT"
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"}]' >> "$GITHUB_OUTPUT"
+              ;;
+            windows-x64)
+              echo "run_windows=true" >> "$GITHUB_OUTPUT"
+              echo "run_macos=false" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[]' >> "$GITHUB_OUTPUT"
+              ;;
+            macos-all)
+              echo "run_windows=false" >> "$GITHUB_OUTPUT"
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"},{"target":"x86_64-apple-darwin","os":"macos-26-intel","arch":"x64","flutter-version":"3.24.5","bridge-artifact":"bridge-artifact","vcpkg-triplet":"x64-osx"}]' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "run_windows=true" >> "$GITHUB_OUTPUT"
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              echo 'bridge_matrix=[{"flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' >> "$GITHUB_OUTPUT"
+              echo 'macos_matrix=[{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","flutter-version":"3.44.9","bridge-artifact":"bridge-artifact-flutter-3.44","vcpkg-triplet":"arm64-osx"},{"target":"x86_64-apple-darwin","os":"macos-26-intel","arch":"x64","flutter-version":"3.24.5","bridge-artifact":"bridge-artifact","vcpkg-triplet":"x64-osx"}]' >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
   generate-bridge:
     name: Generate flutter_rust_bridge (${{ matrix.flutter-version }})
+    needs: [plan]
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - flutter-version: "3.22.3"
-            artifact-name: "bridge-artifact"
-          - flutter-version: "3.44.9"
-            artifact-name: "bridge-artifact-flutter-3.44"
+        include: ${{ fromJson(needs.plan.outputs.bridge_matrix) }}
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -146,7 +196,8 @@ jobs:
 
   build-windows-x64:
     name: Build Windows x64 (Tailscale-Only)
-    needs: [generate-bridge]
+    needs: [plan, generate-bridge]
+    if: ${{ needs.plan.outputs.run_windows == 'true' }}
     runs-on: windows-2022
     steps:
       - name: Export GitHub Actions cache env for vcpkg
@@ -361,26 +412,13 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    needs: [generate-bridge]
+    needs: [plan, generate-bridge]
+    if: ${{ needs.plan.outputs.run_macos == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-            arch: arm64
-            flutter-version: "3.44.9"
-            bridge-artifact: "bridge-artifact-flutter-3.44"
-            vcpkg-triplet: arm64-osx
-          # Upstream flutter-build.yml uses macos-26-intel for x86_64-apple-darwin
-          # (fallback: macos-15-intel if your runner pool requires it; macos-13 is retired).
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-            arch: x64
-            flutter-version: "3.24.5"
-            bridge-artifact: "bridge-artifact"
-            vcpkg-triplet: x64-osx
+        include: ${{ fromJson(needs.plan.outputs.macos_matrix) }}
     env:
       MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
       MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
@@ -582,6 +620,61 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$APP_ZIP"
           shasum -a 256 "$DMG_PATH" "$APP_ZIP"
 
+      - name: Verify macOS bundle dyld library loading under signed entitlements
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="./flutter/build/macos/Build/Products/Release/RustDesk.app"
+          FW_DIR="$(cd "$APP_PATH/Contents/Frameworks" && pwd)"
+
+          echo "=== Codesign details ==="
+          codesign -dvvv "$APP_PATH" 2>&1 || true
+          echo "=== Embedded entitlements ==="
+          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee /tmp/verify-entitlements.plist
+          plutil -lint /tmp/verify-entitlements.plist
+
+          SIGN_ARGS=(--force --options runtime --sign "-")
+          if [[ -n "$MACOS_P12_BASE64" && -n "$MACOS_CODESIGN_IDENTITY" ]]; then
+            SIGN_ARGS=(--force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY")
+          fi
+
+          cat > /tmp/check_dl.c <<'EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+            int failures = 0;
+            for (int i = 1; i < argc; i++) {
+              void *h = dlopen(argv[i], RTLD_NOW);
+              if (!h) {
+                fprintf(stderr, "FAIL %s: %s\n", argv[i], dlerror());
+                failures++;
+              } else {
+                printf("OK   %s\n", argv[i]);
+              }
+            }
+            return failures ? 1 : 0;
+          }
+          EOF
+
+          clang -Wl,-rpath,"$FW_DIR" /tmp/check_dl.c -o /tmp/check_dl
+          codesign "${SIGN_ARGS[@]}" --entitlements /tmp/verify-entitlements.plist /tmp/check_dl
+
+          TARGETS=(
+            "$FW_DIR/FlutterMacOS.framework/Versions/A/FlutterMacOS"
+            "$FW_DIR/App.framework/Versions/A/App"
+            "$FW_DIR/liblibrustdesk.dylib"
+          )
+          for fw in "$FW_DIR"/*.framework; do
+            fw_name="$(basename "$fw" .framework)"
+            fw_bin="$fw/Versions/A/$fw_name"
+            if [[ -f "$fw_bin" && "$fw_name" != "FlutterMacOS" && "$fw_name" != "App" ]]; then
+              TARGETS+=("$fw_bin")
+            fi
+          done
+          /tmp/check_dl "${TARGETS[@]}"
+
+          rm -f /tmp/check_dl /tmp/check_dl.c /tmp/verify-entitlements.plist
+
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -593,7 +686,7 @@ jobs:
 
   publish-release:
     name: Create GitHub Release (if tagged or release_tag set)
-    if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/taildesk-v') }}
+    if: ${{ always() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/taildesk-v')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     needs: [build-windows-x64, build-macos]
     runs-on: ubuntu-latest
     permissions:

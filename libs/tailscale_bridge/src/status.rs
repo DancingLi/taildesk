@@ -338,6 +338,7 @@ pub fn parse_tailscale_status_json(
 /// Runs `tailscale status --json` with a bounded timeout and never panics.
 pub fn query_tailscale_status(direct_port: u16, tailscale_only: bool) -> TailscaleSnapshot {
     let candidates = find_tailscale_binaries();
+    let mut non_running_snapshot: Option<TailscaleSnapshot> = None;
     let mut last_state = "NotInstalled";
     let mut last_err =
         "Tailscale CLI binary was not found in PATH or standard installation paths".to_owned();
@@ -353,20 +354,32 @@ pub fn query_tailscale_status(direct_port: u16, tailscale_only: bool) -> Tailsca
                         if !status_ok && snapshot.error.is_none() && !stderr.trim().is_empty() {
                             snapshot.error = Some(stderr.trim().to_owned());
                         }
-                        if snapshot.available && snapshot.direct_bind_addrs.is_empty() {
-                            let effective_port = if direct_port == 0 {
-                                DEFAULT_DIRECT_PORT
-                            } else {
-                                direct_port
-                            };
-                            let fallback_ips = discover_local_tailscale_ips();
-                            snapshot.direct_bind_addrs =
-                                select_tailscale_bind_addrs(&fallback_ips, effective_port)
-                                    .into_iter()
-                                    .map(|sa| sa.to_string())
-                                    .collect();
+                        if snapshot.available {
+                            if snapshot.direct_bind_addrs.is_empty() {
+                                let effective_port = if direct_port == 0 {
+                                    DEFAULT_DIRECT_PORT
+                                } else {
+                                    direct_port
+                                };
+                                let fallback_ips = discover_local_tailscale_ips();
+                                snapshot.direct_bind_addrs =
+                                    select_tailscale_bind_addrs(&fallback_ips, effective_port)
+                                        .into_iter()
+                                        .map(|sa| sa.to_string())
+                                        .collect();
+                            }
+                            return snapshot;
                         }
-                        return snapshot;
+                        // Non-running CLI state (e.g. `NeedsLogin` from a sandboxed macOS
+                        // App Store CLI or secondary daemon): continue checking other CLI
+                        // binaries and active tunnel interfaces before giving up.
+                        if let Some(ref err) = snapshot.error {
+                            last_err = err.clone();
+                        }
+                        if non_running_snapshot.is_none() {
+                            non_running_snapshot = Some(snapshot);
+                        }
+                        continue;
                     }
                 }
 
@@ -389,15 +402,43 @@ pub fn query_tailscale_status(direct_port: u16, tailscale_only: bool) -> Tailsca
         }
     }
 
-    // Fallback: if the Tailscale CLI failed or was unavailable (for example,
-    // macOS App Store sandbox restrictions), still detect an active local
-    // Tailscale tunnel interface (`utun*` / `tailscale*`) so incoming direct
-    // connections on the Tailscale IP work reliably.
     let local_ips = discover_local_tailscale_ips();
-    if let Some(fallback_snapshot) =
-        build_interface_fallback_snapshot(&local_ips, direct_port, tailscale_only, last_err.clone())
-    {
+    resolve_non_running_with_interface_fallback(
+        non_running_snapshot,
+        &local_ips,
+        direct_port,
+        tailscale_only,
+        last_state,
+        last_err,
+    )
+}
+
+fn resolve_non_running_with_interface_fallback(
+    non_running_snapshot: Option<TailscaleSnapshot>,
+    local_ips: &[IpAddr],
+    direct_port: u16,
+    tailscale_only: bool,
+    last_state: &str,
+    last_err: String,
+) -> TailscaleSnapshot {
+    let preferred_hostname = non_running_snapshot
+        .as_ref()
+        .and_then(|s| s.self_node.as_ref())
+        .map(|n| n.hostname.as_str())
+        .filter(|h| !h.trim().is_empty());
+
+    if let Some(fallback_snapshot) = build_interface_fallback_snapshot(
+        local_ips,
+        direct_port,
+        tailscale_only,
+        preferred_hostname,
+        last_err.clone(),
+    ) {
         return fallback_snapshot;
+    }
+
+    if let Some(snapshot) = non_running_snapshot {
+        return snapshot;
     }
 
     TailscaleSnapshot::unavailable(last_state, tailscale_only, last_err)
@@ -425,6 +466,7 @@ fn build_interface_fallback_snapshot(
     ips: &[IpAddr],
     direct_port: u16,
     tailscale_only: bool,
+    preferred_hostname: Option<&str>,
     cli_err: String,
 ) -> Option<TailscaleSnapshot> {
     let effective_port = if direct_port == 0 {
@@ -455,9 +497,15 @@ fn build_interface_fallback_snapshot(
         "linux"
     };
 
+    let hostname = preferred_hostname
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(local_machine_hostname);
+
     let self_node = TailscalePeer {
         id: "self".to_owned(),
-        hostname: local_machine_hostname(),
+        hostname,
         dns_name: String::new(),
         ipv4,
         ipv6,
@@ -479,7 +527,7 @@ fn build_interface_fallback_snapshot(
         self_node: Some(self_node),
         peers: Vec::new(),
         error: Some(format!(
-            "Local Tailscale IP detected via tunnel interface (incoming connections enabled); peer list unavailable: {cli_err}"
+            "Local Tailscale IP detected via tunnel interface (incoming connections enabled); peer list unavailable ({cli_err})."
         )),
     })
 }
@@ -507,12 +555,22 @@ fn local_machine_hostname() -> String {
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_ifconfig_tailscale_ips(ifconfig_output: &str) -> Vec<IpAddr> {
-    let mut ips = Vec::new();
-    let mut in_active_tunnel = false;
+    struct TunnelCandidate {
+        is_tailscale_mtu: bool,
+        has_tailscale_v6: bool,
+        ips: Vec<IpAddr>,
+    }
+
+    let mut candidates: Vec<TunnelCandidate> = Vec::new();
+    let mut current: Option<TunnelCandidate> = None;
 
     for line in ifconfig_output.lines() {
         if !line.starts_with(char::is_whitespace) && !line.is_empty() {
-            in_active_tunnel = false;
+            if let Some(done) = current.take() {
+                if !done.ips.is_empty() {
+                    candidates.push(done);
+                }
+            }
             if let Some((iface, rest)) = line.split_once(':') {
                 let iface_lower = iface.trim().to_ascii_lowercase();
                 let is_tunnel =
@@ -521,14 +579,25 @@ fn parse_macos_ifconfig_tailscale_ips(ifconfig_output: &str) -> Vec<IpAddr> {
                     .split_once('<')
                     .and_then(|(_, after_open)| after_open.split_once('>'))
                     .is_some_and(|(flags, _)| flags.split(',').any(|f| f.trim() == "UP"));
-                in_active_tunnel = is_tunnel && is_up;
+                if is_tunnel && is_up {
+                    let is_tailscale_mtu = rest
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|w| w[0] == "mtu" && w[1] == "1280");
+                    current = Some(TunnelCandidate {
+                        is_tailscale_mtu,
+                        has_tailscale_v6: false,
+                        ips: Vec::new(),
+                    });
+                }
             }
             continue;
         }
 
-        if !in_active_tunnel {
+        let Some(entry) = current.as_mut() else {
             continue;
-        }
+        };
 
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("inet ") {
@@ -536,8 +605,8 @@ fn parse_macos_ifconfig_tailscale_ips(ifconfig_output: &str) -> Vec<IpAddr> {
                 if let Ok(v4) = token.parse::<std::net::Ipv4Addr>() {
                     if is_tailscale_ipv4(v4) {
                         let ip = IpAddr::V4(v4);
-                        if !ips.contains(&ip) {
-                            ips.push(ip);
+                        if !entry.ips.contains(&ip) {
+                            entry.ips.push(ip);
                         }
                     }
                 }
@@ -547,9 +616,10 @@ fn parse_macos_ifconfig_tailscale_ips(ifconfig_output: &str) -> Vec<IpAddr> {
                 let addr_only = token.split('%').next().unwrap_or(token);
                 if let Ok(v6) = addr_only.parse::<std::net::Ipv6Addr>() {
                     if is_tailscale_ipv6(v6) {
+                        entry.has_tailscale_v6 = true;
                         let ip = IpAddr::V6(v6);
-                        if !ips.contains(&ip) {
-                            ips.push(ip);
+                        if !entry.ips.contains(&ip) {
+                            entry.ips.push(ip);
                         }
                     }
                 }
@@ -557,7 +627,25 @@ fn parse_macos_ifconfig_tailscale_ips(ifconfig_output: &str) -> Vec<IpAddr> {
         }
     }
 
-    ips
+    if let Some(done) = current.take() {
+        if !done.ips.is_empty() {
+            candidates.push(done);
+        }
+    }
+
+    // Prefer genuine Tailscale utun (carries fd7a:115c:a1e0::/48 or mtu 1280) ahead of
+    // any coexisting third-party proxy TUN (e.g. Shadowrocket / Clash).
+    candidates.sort_by_key(|c| (!c.has_tailscale_v6, !c.is_tailscale_mtu));
+
+    let mut ordered = Vec::new();
+    for c in candidates {
+        for ip in c.ips {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+    }
+    ordered
 }
 
 /// Resolves the recommended `OfficeStreamProfile` for a target IP, `ip:port`,
@@ -1059,6 +1147,8 @@ lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tinet 100.64.0.91 netmask 0xffffff00 broadcast 100.64.0.255
 \tinet 192.168.1.20 netmask 0xffffff00
+utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 4064
+\tinet 100.64.0.88 --> 100.64.0.88 netmask 0xffffffff
 utun3: flags=8050<POINTOPOINT,RUNNING,MULTICAST> mtu 1280
 \tinet 100.64.0.92 --> 100.64.0.92 netmask 0xffffffff
 utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
@@ -1067,13 +1157,11 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
 \tinet6 fd7a:115c:a1e0::42%utun4 prefixlen 128
 ";
         let ips = parse_macos_ifconfig_tailscale_ips(sample);
-        assert_eq!(
-            ips,
-            vec![
-                "100.64.0.42".parse::<IpAddr>().unwrap(),
-                "fd7a:115c:a1e0::42".parse::<IpAddr>().unwrap(),
-            ]
-        );
+        // Genuine Tailscale utun4 (mtu 1280 + fd7a:115c:a1e0::) must come ahead of proxy utun2
+        assert_eq!(ips[0], "100.64.0.42".parse::<IpAddr>().unwrap());
+        assert_eq!(ips[1], "fd7a:115c:a1e0::42".parse::<IpAddr>().unwrap());
+        assert!(!ips.contains(&"100.64.0.91".parse::<IpAddr>().unwrap()));
+        assert!(!ips.contains(&"100.64.0.92".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -1086,6 +1174,7 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &ips,
             DEFAULT_DIRECT_PORT,
             true,
+            Some("TestMac"),
             "Tailscale.CLIError error 3".to_owned(),
         )
         .expect("fallback snapshot should be constructed");
@@ -1101,6 +1190,7 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             ]
         );
         let self_node = snap.self_node.expect("self_node populated");
+        assert_eq!(self_node.hostname, "TestMac");
         assert_eq!(self_node.ipv4.as_deref(), Some("100.64.0.42"));
         assert_eq!(self_node.connect_target, "100.64.0.42");
         assert!(self_node.online);
@@ -1109,5 +1199,49 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             .as_deref()
             .unwrap_or("")
             .contains("Tailscale.CLIError error 3"));
+    }
+
+    #[test]
+    fn overrides_needs_login_cli_when_active_utun_ip_exists() {
+        let needs_login = parse_tailscale_status_json(
+            r#"{"BackendState":"NeedsLogin","Self":{"HostName":"TestMac","TailscaleIPs":[]},"Peer":null}"#,
+            DEFAULT_DIRECT_PORT,
+            true,
+        )
+        .unwrap();
+        assert!(!needs_login.available);
+
+        let local_ips = vec!["100.64.0.42".parse::<IpAddr>().unwrap()];
+        let resolved = resolve_non_running_with_interface_fallback(
+            Some(needs_login.clone()),
+            &local_ips,
+            DEFAULT_DIRECT_PORT,
+            true,
+            "Unavailable",
+            "Tailscale backend state is NeedsLogin".to_owned(),
+        );
+        assert!(resolved.available);
+        assert_eq!(resolved.backend_state, "Running");
+        assert_eq!(resolved.direct_bind_addrs, vec!["100.64.0.42:21118"]);
+        assert_eq!(
+            resolved.self_node.as_ref().map(|n| n.hostname.as_str()),
+            Some("TestMac")
+        );
+        assert_eq!(
+            resolved.self_node.as_ref().and_then(|n| n.ipv4.as_deref()),
+            Some("100.64.0.42")
+        );
+
+        // When no active utun IP exists, preserve the authoritative NeedsLogin state.
+        let still_needs_login = resolve_non_running_with_interface_fallback(
+            Some(needs_login),
+            &[],
+            DEFAULT_DIRECT_PORT,
+            true,
+            "Unavailable",
+            "Tailscale backend state is NeedsLogin".to_owned(),
+        );
+        assert!(!still_needs_login.available);
+        assert_eq!(still_needs_login.backend_state, "NeedsLogin");
     }
 }
